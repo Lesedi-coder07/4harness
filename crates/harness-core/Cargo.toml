@@ -1,0 +1,25 @@
+[package]
+name = "harness-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Event-sourced agent turn engine with parallel tool execution, stateless HITL pause/resume, and DLP policy enforcement."
+
+[dependencies]
+harness-policy.workspace = true
+harness-proto.workspace = true
+harness-providers.workspace = true
+harness-sandbox.workspace = true
+harness-storage.workspace = true
+harness-tools.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

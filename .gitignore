@@ -1,0 +1,26 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Secrets & Local Environment (NEVER COMMIT)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+credentials.json
+
+# Local Harness Runtime State
+.harness/
+*.db
+*.db-shm
+*.db-wal
+*.sock
+
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~

@@ -1,0 +1,667 @@
+//! `harness` — Single-binary Enterprise Agent Harness CLI, interactive REPL, and HTTP+SSE daemon.
+
+use std::io::{self, BufRead, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use harness_core::{EngineConfig, HarnessEngine, TurnOutcome};
+use harness_policy::{EnterprisePolicyEngine, PolicyConfig, SecretRedactor};
+use harness_proto::{ApprovalRequest, PolicyDecision, ToolSource, TurnStreamEvent};
+use harness_providers::{ComposedHttpProvider, ModelProvider, OpenAiDialectKind};
+use harness_sandbox::{select_sandbox, SandboxMode, SeatbeltSandbox};
+use harness_storage::{EventStore, SqliteEventStore};
+use harness_tools::ToolRegistry;
+use tokio::sync::mpsc;
+
+const CYAN: &str = "\x1b[36m";
+const GREEN: &str = "\x1b[32m";
+const YELLOW: &str = "\x1b[33m";
+const RED: &str = "\x1b[31m";
+const DIM: &str = "\x1b[2m";
+const BOLD: &str = "\x1b[1m";
+const RESET: &str = "\x1b[0m";
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliDialect {
+    OpenaiChat,
+    OpenaiResponses,
+}
+
+impl From<CliDialect> for OpenAiDialectKind {
+    fn from(d: CliDialect) -> Self {
+        match d {
+            CliDialect::OpenaiChat => OpenAiDialectKind::OpenaiChat,
+            CliDialect::OpenaiResponses => OpenAiDialectKind::OpenaiResponses,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliSandbox {
+    Auto,
+    Seatbelt,
+    Scoped,
+}
+
+impl From<CliSandbox> for SandboxMode {
+    fn from(s: CliSandbox) -> Self {
+        match s {
+            CliSandbox::Auto => SandboxMode::Auto,
+            CliSandbox::Seatbelt => SandboxMode::Seatbelt,
+            CliSandbox::Scoped => SandboxMode::Scoped,
+        }
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "harness",
+    version,
+    about = "Fast, security-hardened enterprise AI agent runtime (CLI + HTTP/SSE Daemon)"
+)]
+struct Cli {
+    /// OpenAI API key (defaults to `OPENAI_API_KEY` env var or `.env`).
+    #[arg(long, env = "OPENAI_API_KEY", hide_env_values = true, global = true)]
+    api_key: Option<String>,
+
+    /// Model ID on OpenAI or compatible gateway.
+    #[arg(
+        short,
+        long,
+        env = "HARNESS_MODEL",
+        default_value = "gpt-4.1",
+        global = true
+    )]
+    model: String,
+
+    /// OpenAI wire dialect (`openai-chat` for /v1/chat/completions or `openai-responses` for /v1/responses).
+    #[arg(long, env = "HARNESS_OPENAI_DIALECT", value_enum, global = true)]
+    dialect: Option<CliDialect>,
+
+    /// Override provider base URL (defaults to `https://api.openai.com/v1`).
+    #[arg(long, env = "OPENAI_BASE_URL", global = true)]
+    base_url: Option<String>,
+
+    /// Target workspace directory (defaults to current directory).
+    #[arg(short, long, global = true)]
+    workspace: Option<PathBuf>,
+
+    /// SQLite event-store path (defaults to `<workspace>/.harness/state.db`).
+    #[arg(long, env = "HARNESS_DB_PATH", global = true)]
+    db: Option<PathBuf>,
+
+    /// OS command sandbox driver (`auto`, `seatbelt`, or `scoped`).
+    #[arg(long, value_enum, default_value_t = CliSandbox::Auto, global = true)]
+    sandbox: CliSandbox,
+
+    /// Automatically approve human-in-the-loop prompts (for non-interactive CI runs).
+    #[arg(short = 'y', long, global = true)]
+    yes: bool,
+
+    /// Direct one-shot prompt shortcut (`harness "explain this repository"`).
+    #[arg(value_name = "PROMPT")]
+    prompt: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run a single prompt against the workspace and stream tool execution live.
+    Run {
+        /// Prompt to execute.
+        prompt: String,
+        /// Resume an existing session ID instead of starting a new session.
+        #[arg(short, long)]
+        session: Option<String>,
+    },
+
+    /// Start an interactive multi-turn agent REPL in the terminal.
+    Chat {
+        /// Resume an existing session ID.
+        #[arg(short, long)]
+        session: Option<String>,
+    },
+
+    /// Start the headless HTTP + SSE daemon and remote worker coordinator.
+    Serve {
+        /// Socket address to bind.
+        #[arg(long, env = "HARNESS_BIND", default_value = "127.0.0.1:4800")]
+        bind: SocketAddr,
+    },
+
+    /// Inspect or cryptographically verify tamper-evident session event logs.
+    Sessions {
+        #[command(subcommand)]
+        action: SessionCommands,
+    },
+
+    /// List built-in native Rust tools and their JSON schemas.
+    Tools {
+        /// Print full JSON schemas.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Check API credentials, OS sandbox support, and SQLite WAL health.
+    Doctor,
+}
+
+#[derive(Subcommand, Debug)]
+enum SessionCommands {
+    /// List recent sessions in the SQLite event store.
+    List,
+    /// Print every hash-chained event in a session.
+    Inspect { session_id: String },
+    /// Cryptographically verify the SHA-256 event hash chain of a session.
+    Verify { session_id: String },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    load_env_files();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+    let workspace = resolve_workspace(cli.workspace.as_deref())?;
+    let db_path = cli
+        .db
+        .clone()
+        .unwrap_or_else(|| workspace.join(".harness").join("state.db"));
+
+    match (&cli.command, &cli.prompt) {
+        (Some(Commands::Tools { json }), _) => {
+            let reg = ToolRegistry::with_builtin_defaults();
+            let defs = reg.definitions();
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&defs)?);
+            } else {
+                println!("{BOLD}Built-in Native Rust Tools ({}):{RESET}", defs.len());
+                for d in defs {
+                    println!("  {CYAN}{:<14}{RESET} {}", d.name, d.description);
+                }
+            }
+            return Ok(());
+        }
+        (Some(Commands::Doctor), _) => {
+            run_doctor(&cli, &workspace, &db_path)?;
+            return Ok(());
+        }
+        (Some(Commands::Sessions { action }), _) => {
+            let store = SqliteEventStore::open(&db_path)?;
+            run_session_command(&store, action).await?;
+            return Ok(());
+        }
+        (Some(Commands::Serve { bind }), _) => {
+            let engine = build_live_engine(&cli, &db_path)?;
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            println!(
+                "{BOLD}{GREEN}⚡ Harness daemon listening on http://{bind}{RESET}\n  \
+                 {DIM}Model:{RESET}     {}\n  \
+                 {DIM}Sandbox:{RESET}   {}\n  \
+                 {DIM}Workspace:{RESET} {}\n  \
+                 {DIM}Store:{RESET}     {}",
+                engine.provider().default_model(),
+                engine.sandbox_driver_name(),
+                workspace.display(),
+                db_path.display()
+            );
+            harness_server::serve(listener, engine, workspace).await?;
+            return Ok(());
+        }
+        (Some(Commands::Run { prompt, session }), _) => {
+            let engine = build_live_engine(&cli, &db_path)?;
+            let session_id = match session {
+                Some(id) => id.clone(),
+                None => {
+                    engine
+                        .create_session(&workspace, Some(&cli.model), None)
+                        .await?
+                }
+            };
+            execute_interactive_turn(&engine, &session_id, prompt, cli.yes).await?;
+            return Ok(());
+        }
+        (Some(Commands::Chat { session }), _) => {
+            let engine = build_live_engine(&cli, &db_path)?;
+            let session_id = match session {
+                Some(id) => id.clone(),
+                None => {
+                    engine
+                        .create_session(&workspace, Some(&cli.model), None)
+                        .await?
+                }
+            };
+            run_repl(&engine, &workspace, &db_path, &session_id, cli.yes).await?;
+            return Ok(());
+        }
+        (None, Some(direct_prompt)) => {
+            let engine = build_live_engine(&cli, &db_path)?;
+            let session_id = engine
+                .create_session(&workspace, Some(&cli.model), None)
+                .await?;
+            execute_interactive_turn(&engine, &session_id, direct_prompt, cli.yes).await?;
+            return Ok(());
+        }
+        (None, None) => {
+            let engine = build_live_engine(&cli, &db_path)?;
+            let session_id = engine
+                .create_session(&workspace, Some(&cli.model), None)
+                .await?;
+            run_repl(&engine, &workspace, &db_path, &session_id, cli.yes).await?;
+            return Ok(());
+        }
+    }
+}
+
+/// User-level config directory: `$HARNESS_HOME`, else `$XDG_CONFIG_HOME/harness`,
+/// else `~/.config/harness`.
+fn global_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("HARNESS_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("harness"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".config").join("harness"))
+}
+
+/// Load `.env` files without overriding variables already set in the shell.
+/// Precedence: shell env > project `.env` (cwd or ancestors) > global `~/.config/harness/.env`.
+/// The global file lets an installed `harness` binary run from any directory.
+fn load_env_files() {
+    let _ = dotenvy::dotenv();
+    if let Some(global) = global_config_dir().map(|d| d.join(".env")) {
+        if global.is_file() {
+            let _ = dotenvy::from_path(&global);
+        }
+    }
+}
+
+fn resolve_workspace(explicit: Option<&Path>) -> Result<PathBuf> {
+    let raw = match explicit {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_dir().context("failed to read current working directory")?,
+    };
+    Ok(std::fs::canonicalize(&raw).unwrap_or(raw))
+}
+
+fn resolve_dialect(cli: &Cli) -> OpenAiDialectKind {
+    if let Some(d) = cli.dialect {
+        return d.into();
+    }
+    if cli.model.contains("codex") {
+        OpenAiDialectKind::OpenaiResponses
+    } else {
+        OpenAiDialectKind::OpenaiChat
+    }
+}
+
+fn build_live_engine(cli: &Cli, db_path: &Path) -> Result<Arc<HarnessEngine>> {
+    let dialect = resolve_dialect(cli);
+    let provider: Arc<dyn ModelProvider> = match &cli.api_key {
+        Some(key) => Arc::new(ComposedHttpProvider::openai_from_key(
+            key,
+            &cli.model,
+            dialect,
+            cli.base_url.clone(),
+        )?),
+        None => Arc::new(ComposedHttpProvider::openai_from_env(
+            &cli.model,
+            dialect,
+            cli.base_url.clone(),
+        )?),
+    };
+
+    let store = Arc::new(SqliteEventStore::open(db_path)?);
+    let policy = Arc::new(EnterprisePolicyEngine::new(PolicyConfig::default()));
+    let redactor = Arc::new(SecretRedactor::new());
+    let tools = ToolRegistry::with_builtin_defaults();
+    let sandbox = select_sandbox(cli.sandbox.into());
+
+    Ok(Arc::new(HarnessEngine::new(
+        store,
+        provider,
+        policy,
+        redactor,
+        tools,
+        sandbox,
+        EngineConfig::default(),
+    )))
+}
+
+async fn execute_interactive_turn(
+    engine: &HarnessEngine,
+    session_id: &str,
+    prompt: &str,
+    auto_approve: bool,
+) -> Result<()> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let printer = spawn_terminal_stream_renderer(rx);
+    let mut outcome = engine.run_turn(session_id, prompt, Some(tx)).await?;
+    let _ = printer.await;
+
+    while let TurnOutcome::PausedForApproval { approval, .. } = outcome {
+        let approved = prompt_user_for_approval(&approval, auto_approve)?;
+        let (tx_next, rx_next) = mpsc::unbounded_channel();
+        let printer_next = spawn_terminal_stream_renderer(rx_next);
+        outcome = engine
+            .resolve_approval(
+                session_id,
+                &approval.approval_id,
+                approved,
+                "local-cli-operator",
+                None,
+                Some(tx_next),
+            )
+            .await?;
+        let _ = printer_next.await;
+    }
+
+    if let TurnOutcome::Completed { steps, usage, .. } = outcome {
+        println!(
+            "\n{DIM}── session={session_id} · steps={steps} · tokens={} (in={}, cached={}, out={}) ──{RESET}",
+            usage.total_tokens, usage.input_tokens, usage.cached_input_tokens, usage.output_tokens
+        );
+    }
+
+    Ok(())
+}
+
+fn spawn_terminal_stream_renderer(
+    mut rx: mpsc::UnboundedReceiver<TurnStreamEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut streaming_text = false;
+
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                TurnStreamEvent::ReasoningDelta { delta } => {
+                    print!("{DIM}{delta}{RESET}");
+                    let _ = io::stdout().flush();
+                    streaming_text = true;
+                }
+                TurnStreamEvent::TextDelta { delta } => {
+                    print!("{delta}");
+                    let _ = io::stdout().flush();
+                    streaming_text = true;
+                }
+                TurnStreamEvent::ToolCallReady { tool_call } => {
+                    if streaming_text {
+                        println!();
+                        streaming_text = false;
+                    }
+                    let compact_args: String = tool_call.arguments.chars().take(120).collect();
+                    println!(
+                        "{CYAN}▸ {BOLD}{}{RESET} {DIM}{}{RESET}",
+                        tool_call.name, compact_args
+                    );
+                }
+                TurnStreamEvent::PolicyEvaluated {
+                    tool_name,
+                    decision,
+                    ..
+                } => match decision {
+                    PolicyDecision::Allow => {}
+                    PolicyDecision::RequireApproval { reason } => {
+                        println!("{YELLOW}⚠ Policy gate on `{tool_name}`: {reason}{RESET}");
+                    }
+                    PolicyDecision::Deny { reason } => {
+                        println!("{RED}✗ Policy blocked `{tool_name}`: {reason}{RESET}");
+                    }
+                },
+                TurnStreamEvent::ToolExecutionCompleted { result } => {
+                    let status_badge = if result.is_error {
+                        format!("{RED}✗ error{RESET}")
+                    } else {
+                        format!("{GREEN}✓ ok{RESET}")
+                    };
+                    let redact_note = if result.redactions_applied > 0 {
+                        format!(
+                            " · {YELLOW}{} secret(s) redacted{RESET}",
+                            result.redactions_applied
+                        )
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "  {status_badge} {DIM}{} ({}ms){RESET}{redact_note}",
+                        result.name, result.duration_ms
+                    );
+                    if let Some(diff) = &result.diff {
+                        print_colored_diff(diff);
+                    }
+                }
+                TurnStreamEvent::Error { message } => {
+                    if streaming_text {
+                        println!();
+                        streaming_text = false;
+                    }
+                    eprintln!("{RED}Error: {message}{RESET}");
+                }
+                _ => {}
+            }
+        }
+        if streaming_text {
+            println!();
+        }
+    })
+}
+
+fn print_colored_diff(diff: &str) {
+    for (idx, line) in diff.lines().enumerate() {
+        if idx >= 24 {
+            println!("    {DIM}... (diff preview truncated){RESET}");
+            break;
+        }
+        if line.starts_with('+') && !line.starts_with("+++") {
+            println!("    {GREEN}{line}{RESET}");
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            println!("    {RED}{line}{RESET}");
+        } else if line.starts_with("@@") {
+            println!("    {CYAN}{line}{RESET}");
+        }
+    }
+}
+
+fn prompt_user_for_approval(approval: &ApprovalRequest, auto_approve: bool) -> Result<bool> {
+    println!(
+        "\n{YELLOW}{BOLD}Approval Required:{RESET} {}\n  {DIM}Tool:{RESET} {}\n  {DIM}Args:{RESET} {}",
+        approval.reason, approval.tool_call.name, approval.tool_call.arguments
+    );
+    if auto_approve {
+        println!("{GREEN}Auto-approved via --yes{RESET}");
+        return Ok(true);
+    }
+    print!("{BOLD}Approve execution? [y/N]: {RESET}");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let trimmed = answer.trim().to_ascii_lowercase();
+    Ok(trimmed == "y" || trimmed == "yes")
+}
+
+async fn run_repl(
+    engine: &HarnessEngine,
+    workspace: &Path,
+    db_path: &Path,
+    session_id: &str,
+    auto_approve: bool,
+) -> Result<()> {
+    println!(
+        "{BOLD}⚡ Harness v{}{RESET} · model={CYAN}{}{RESET} · sandbox={GREEN}{}{RESET}\n\
+         {DIM}Workspace: {} · Session: {session_id}{RESET}\n\
+         {DIM}Type a prompt, or `/tools`, `/verify`, `/events`, `/session`, `/quit`.{RESET}\n",
+        env!("CARGO_PKG_VERSION"),
+        engine.provider().default_model(),
+        engine.sandbox_driver_name(),
+        workspace.display(),
+    );
+
+    let stdin = io::stdin();
+    loop {
+        print!("{BOLD}{CYAN}harness>{RESET} ");
+        io::stdout().flush()?;
+
+        let mut line = String::new();
+        let bytes = stdin.lock().read_line(&mut line)?;
+        if bytes == 0 {
+            println!();
+            break;
+        }
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+
+        match input {
+            "/quit" | "/exit" => break,
+            "/help" => {
+                println!(
+                    "  {CYAN}/tools{RESET}    List active native & remote tools\n  \
+                     {CYAN}/verify{RESET}   Cryptographically verify this session's SHA-256 event hash chain\n  \
+                     {CYAN}/events{RESET}   Show persisted event envelopes for this session\n  \
+                     {CYAN}/session{RESET}  Show session metadata & SQLite WAL location\n  \
+                     {CYAN}/quit{RESET}     Exit REPL"
+                );
+            }
+            "/tools" => {
+                for t in engine.tool_definitions().await {
+                    let badge = match t.source {
+                        ToolSource::NativeRust => "rust",
+                        ToolSource::RemoteWorker { .. } => "worker",
+                        ToolSource::Mcp { .. } => "mcp",
+                    };
+                    println!("  {CYAN}{:<16}{RESET} {DIM}[{badge}]{RESET} {}", t.name, t.description);
+                }
+            }
+            "/verify" => match engine.store().verify_session_chain(session_id).await {
+                Ok(count) => println!(
+                    "{GREEN}✓ Verified {count} SHA-256 hash-chained events with zero tampering.{RESET}"
+                ),
+                Err(err) => eprintln!("{RED}✗ Integrity error: {err}{RESET}"),
+            },
+            "/events" => {
+                let events = engine.store().load_events(session_id).await?;
+                for e in events {
+                    println!(
+                        "  #{:<3} {DIM}{}..{}{RESET} {:?}",
+                        e.seq,
+                        &e.event_hash[..8],
+                        &e.event_hash[56..],
+                        std::mem::discriminant(&e.event)
+                    );
+                }
+            }
+            "/session" => {
+                println!(
+                    "  Session:   {session_id}\n  Model:     {}\n  Sandbox:   {}\n  Workspace: {}\n  Database:  {}",
+                    engine.provider().default_model(),
+                    engine.sandbox_driver_name(),
+                    workspace.display(),
+                    db_path.display()
+                );
+            }
+            prompt => {
+                if let Err(err) =
+                    execute_interactive_turn(engine, session_id, prompt, auto_approve).await
+                {
+                    eprintln!("{RED}Turn failed: {err}{RESET}");
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_session_command(store: &SqliteEventStore, cmd: &SessionCommands) -> Result<()> {
+    match cmd {
+        SessionCommands::List => {
+            let list = store.list_sessions(30).await?;
+            if list.is_empty() {
+                println!("No sessions recorded yet.");
+            } else {
+                for s in list {
+                    println!(
+                        "{CYAN}{}{RESET}  model={:<12} events={:<4} status={:?}  updated={}",
+                        s.session_id,
+                        s.model,
+                        s.event_count,
+                        s.status,
+                        s.updated_at.to_rfc3339()
+                    );
+                }
+            }
+        }
+        SessionCommands::Inspect { session_id } => {
+            let events = store.load_events(session_id).await?;
+            println!("{}", serde_json::to_string_pretty(&events)?);
+        }
+        SessionCommands::Verify { session_id } => {
+            let count = store.verify_session_chain(session_id).await?;
+            println!(
+                "{GREEN}✓ Session `{session_id}` verified ({count} SHA-256 hash-chained events intact).{RESET}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_doctor(cli: &Cli, workspace: &Path, db_path: &Path) -> Result<()> {
+    println!("{BOLD}Harness Environment Doctor{RESET}");
+    let key_opt = cli
+        .api_key
+        .clone()
+        .or_else(|| std::env::var("OPENAI_API_KEY").ok());
+
+    match key_opt {
+        Some(k) if !k.trim().is_empty() => {
+            let trimmed = k.trim();
+            let masked = if trimmed.len() > 10 {
+                format!("{}...{}", &trimmed[..6], &trimmed[trimmed.len() - 4..])
+            } else {
+                "[set]".into()
+            };
+            println!("  {GREEN}✓{RESET} OPENAI_API_KEY:  configured ({masked})");
+        }
+        _ => {
+            println!(
+                "  {YELLOW}!{RESET} OPENAI_API_KEY:  not set (export OPENAI_API_KEY=sk-..., create `.env`, or add it to {})",
+                global_config_dir()
+                    .map(|d| d.join(".env").display().to_string())
+                    .unwrap_or_else(|| "~/.config/harness/.env".into())
+            );
+        }
+    }
+
+    let dialect = resolve_dialect(cli);
+    println!(
+        "  {GREEN}✓{RESET} Model & Dialect: {} ({dialect:?})",
+        cli.model
+    );
+    println!(
+        "  {GREEN}✓{RESET} macOS Seatbelt:  {}",
+        if SeatbeltSandbox::is_supported() {
+            "available (kernel write containment active)"
+        } else {
+            "unavailable on this host (using secret-scrubbed scoped-process sandbox)"
+        }
+    );
+    let _store = SqliteEventStore::open(db_path)?;
+    println!("  {GREEN}✓{RESET} SQLite WAL DB:   {}", db_path.display());
+    println!("  {GREEN}✓{RESET} Workspace Root:  {}", workspace.display());
+    Ok(())
+}

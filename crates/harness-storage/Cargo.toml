@@ -1,0 +1,18 @@
+[package]
+name = "harness-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Append-only hash-chained SQLite WAL event store and deterministic conversation history projector for Harness."
+
+[dependencies]
+harness-proto.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

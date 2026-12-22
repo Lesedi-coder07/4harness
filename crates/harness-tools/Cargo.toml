@@ -1,0 +1,23 @@
+[package]
+name = "harness-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "High-speed native Rust built-in tools (embedded ripgrep search, fuzzy file patcher, directory walker, and sandboxed shell) for Harness."
+
+[dependencies]
+harness-policy.workspace = true
+harness-proto.workspace = true
+harness-sandbox.workspace = true
+async-trait.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+ignore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

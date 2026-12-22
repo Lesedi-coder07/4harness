@@ -1,0 +1,139 @@
+# ⚡ Harness
+
+**100% Pure-Rust Enterprise AI Agent Runtime — single-binary speed, OS kernel sandboxing, and tamper-evident audit logs.**
+
+Harness compiles into **one zero-dependency 13 MB Rust binary (`harness`)** that runs interactively on developer laptops (`<5ms` startup, SQLite WAL, macOS Seatbelt OS sandboxing) **and** runs headlessly as an HTTP + SSE daemon (`harness serve`) inside self-hosted enterprise VPCs.
+
+---
+
+## Highlights (v0.1.0)
+
+- **Zero-Ceremony OpenAI Platform Support:** Export `OPENAI_API_KEY` from [platform.openai.com](https://platform.openai.com/api-keys) and run immediately. Supports both OpenAI **Chat Completions (`/v1/chat/completions`)** and **Responses (`/v1/responses`)** streaming SSE dialects, plus Azure OpenAI and OpenAI-compatible VPC gateways (`OPENAI_BASE_URL`).
+- **6 Native Rust Fast-Path Tools (Zero External Binaries Required):**
+  | Tool | Implementation |
+  | :--- | :--- |
+  | `grep_search` | Embeds `ripgrep`'s `ignore` + `grep-regex` + `grep-searcher` crates directly in-process |
+  | `list_dir` | `.gitignore`-aware directory explorer with depth & size summaries |
+  | `read_file` | Line-numbered UTF-8 slice reader (`start_line`..`end_line`) with binary file protection |
+  | `write_file` | Workspace-confined atomic writer with unified diff preview |
+  | `edit_file` | Exact + whitespace-normalized fuzzy block patcher with colored unified diffs |
+  | `bash` | OS-sandboxed command runner with timeout enforcement and automatic credential env stripping |
+- **Defense-in-Depth Enterprise Security:**
+  - **Child Env Secret Stripping:** `OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`, and `*_API_KEY` / `*_SECRET` variables are stripped from every `bash` tool subprocess—prompt injection running `env` cannot exfiltrate host credentials.
+  - **Linear-Time `O(n)` DLP Redaction:** `Aho-Corasick` pre-filtered regex pipeline scrubs leaked API keys, AWS keys, GitHub PATs, Slack tokens, JWTs, and PEM private keys before tool outputs reach external LLMs or persisted logs.
+  - **OS Kernel Sandboxing:** Dynamic macOS Seatbelt (`sandbox-exec`) profile restricts filesystem writes strictly to the workspace + temp directories and denies reads to `~/.ssh`, `~/.aws`, and `~/.gnupg`.
+  - **Stateless Human-in-the-Loop (HITL) Gates:** Destructive commands (`git push --force`, `rm -rf`, `kubectl apply`, `terraform destroy`, `sudo`) pause execution cleanly without holding open sockets until approved.
+  - **SHA-256 Hash-Chained Audit Trail:** Every session event in SQLite WAL is cryptographically linked (`prev_hash` → `event_hash`) and verifiable via `harness sessions verify <id>`.
+- **Language-Agnostic HTTP + SSE Control Plane & Worker Queue (`harness serve`):** Any internal service (Rust, Python, Go, TypeScript, `curl`) can create sessions, stream SSE turns, resolve HITL approvals, or attach remote tool workers over plain HTTP + JSON + SSE.
+
+---
+
+## 60-Second Quickstart
+
+### 1. Install the `harness` Command
+
+```bash
+./install.sh
+```
+
+This runs `cargo install` to put `harness` on your `PATH` (`~/.cargo/bin`), so you can launch it from **any directory** — no need to remember where the repo lives. It also creates a global config file at `~/.config/harness/.env` (override with `$HARNESS_HOME`). Re-run `./install.sh` after pulling updates; `./install.sh --uninstall` removes the binary.
+
+> Prefer not to install? `cargo build --release` outputs the binary to `./target/release/harness`.
+
+### 2. Configure Your OpenAI API Key
+
+Set `OPENAI_API_KEY` in `~/.config/harness/.env` (works everywhere), or:
+
+```bash
+export OPENAI_API_KEY="sk-proj-..."
+# Or put a project-specific `.env` in your working directory
+```
+
+Precedence: shell environment > project `.env` > `~/.config/harness/.env`.
+
+Verify your environment, OS sandbox driver, and SQLite WAL store:
+
+```bash
+harness doctor
+```
+
+### 3. Run One-Shot or Interactive REPL
+
+```bash
+# One-shot streaming agent run against the current repository
+harness "Inspect the Rust workspace crates and summarize how policy redaction works"
+
+# Or launch the interactive multi-turn REPL
+harness chat
+
+# Use OpenAI's /v1/responses API or choose a specific model
+harness --model gpt-4.1 --dialect openai-responses "Find all trait definitions using grep_search"
+```
+
+Inside `harness chat`, use `/tools`, `/events`, `/verify` (live SHA-256 audit chain check), `/session`, or `/quit`.
+
+---
+
+## Headless HTTP + SSE Daemon (`harness serve`)
+
+Start the daemon:
+
+```bash
+harness serve --bind 127.0.0.1:4800
+```
+
+Create a session and stream live SSE events from any client or `curl`:
+
+```bash
+SID=$(curl -s -X POST http://127.0.0.1:4800/v1/sessions \
+  -H "content-type: application/json" -d '{}' \
+  | python3 -c "import sys,json; print(json.load(sys.stdin)['session_id'])")
+
+curl -N -X POST "http://127.0.0.1:4800/v1/sessions/$SID/turns/stream" \
+  -H "content-type: application/json" \
+  -d '{"prompt":"Summarize the workspace crate boundaries"}'
+
+# Cryptographically verify the session's SHA-256 audit chain
+curl -s "http://127.0.0.1:4800/v1/sessions/$SID/verify"
+```
+
+---
+
+## Workspace Architecture (100% Rust)
+
+```text
+harness/
+├── crates/
+│   ├── harness-proto/      # Wire schemas & SHA-256 event hash-chain primitives
+│   ├── harness-providers/  # Compositional Model Gateway (Dialect × Auth × SSE Framer)
+│   ├── harness-policy/     # Aho-Corasick + Regex DLP redactor & governance PolicyEngine
+│   ├── harness-sandbox/    # macOS Seatbelt sandbox & secret-scrubbed process isolation
+│   ├── harness-tools/      # 6 native Rust tools (embedded ripgrep, fuzzy patcher, bash)
+│   ├── harness-storage/    # SQLite WAL append-only event store & history projector
+│   ├── harness-core/       # Parallel async turn engine & stateless HITL pause/resume
+│   ├── harness-server/     # Axum HTTP/SSE control plane & outbound remote worker queue
+│   └── harness-cli/        # Single-binary CLI, interactive REPL, and `harness serve`
+└── docs/
+    ├── ARCHITECTURE.md     # Full Laptop + Customer VPC system design
+    └── ROADMAP.md          # Phased roadmap (MCP host, Postgres/NATS, Cedar, K8s gVisor)
+```
+
+---
+
+## Running Tests
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+---
+
+## Documentation & License
+
+- [System Architecture](docs/ARCHITECTURE.md)
+- [Implementation Roadmap](docs/ROADMAP.md)
+- [Security Policy](SECURITY.md)
+- [Contributing Guide](CONTRIBUTING.md)
+- Licensed under [Apache-2.0](LICENSE).

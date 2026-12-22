@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/harness-proto",
+    "crates/harness-providers",
+    "crates/harness-policy",
+    "crates/harness-sandbox",
+    "crates/harness-tools",
+    "crates/harness-storage",
+    "crates/harness-core",
+    "crates/harness-server",
+    "crates/harness-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+harness-proto = { path = "crates/harness-proto" }
+harness-providers = { path = "crates/harness-providers" }
+harness-policy = { path = "crates/harness-policy" }
+harness-sandbox = { path = "crates/harness-sandbox" }
+harness-tools = { path = "crates/harness-tools" }
+harness-storage = { path = "crates/harness-storage" }
+harness-core = { path = "crates/harness-core" }
+harness-server = { path = "crates/harness-server" }
+
+anyhow = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+async-trait = "0.1"
+bytes = "1.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.12", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+hex = "0.4"
+aho-corasick = "1.1"
+regex = "1.11"
+ignore = "0.4"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+similar = "2.7"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+axum = "0.7"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+dotenvy = "0.15"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tempfile = "3.15"

@@ -1,0 +1,845 @@
+//! Event-sourced agent execution runtime (`HarnessEngine`).
+//!
+//! Coordinates `ModelProvider`, `PolicyEngine`, `SecretRedactor`, `ToolRegistry`,
+//! `SandboxDriver`, and `EventStore` with parallel tool execution and zero-socket
+//! human-in-the-loop (HITL) pause/resume.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use futures_util::future::join_all;
+use harness_policy::{PolicyEngine, SecretRedactor};
+use harness_proto::{
+    ApprovalRequest, PolicyDecision, SessionEvent, SessionId, SessionSummary, TokenUsage, ToolCall,
+    ToolDefinition, ToolResult, TurnId, TurnStreamEvent,
+};
+use harness_providers::{CompletionRequest, ModelProvider, ProviderError, ProviderStreamChunk};
+use harness_sandbox::SandboxDriver;
+use harness_storage::{reconstruct_messages, EventStore, StorageError};
+use harness_tools::{ToolExecutionContext, ToolHandler, ToolRegistry};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, RwLock};
+use uuid::Uuid;
+
+pub const DEFAULT_SYSTEM_PROMPT: &str = "\
+You are Harness, a fast, security-hardened enterprise engineering agent.
+Use the provided tools (`list_dir`, `grep_search`, `read_file`, `edit_file`, `write_file`, `bash`, and any registered SDK tools) to inspect, verify, and modify the workspace accurately.
+Prefer `grep_search`, `list_dir`, and `read_file` before making edits, and keep explanations crisp and factual.";
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+
+    #[error("model provider error: {0}")]
+    Provider(#[from] ProviderError),
+
+    #[error("approval `{approval_id}` not found for session `{session_id}`")]
+    ApprovalNotFound {
+        session_id: String,
+        approval_id: String,
+    },
+
+    #[error("turn exceeded maximum step budget ({0} steps)")]
+    MaxStepsExceeded(usize),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineConfig {
+    pub system_prompt: String,
+    pub max_steps_per_turn: usize,
+    pub command_timeout: Duration,
+    pub allow_network: bool,
+    pub redact_secrets: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            max_steps_per_turn: 25,
+            command_timeout: Duration::from_secs(60),
+            allow_network: true,
+            redact_secrets: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum TurnOutcome {
+    Completed {
+        session_id: SessionId,
+        turn_id: TurnId,
+        final_text: String,
+        steps: usize,
+        usage: TokenUsage,
+    },
+    PausedForApproval {
+        session_id: SessionId,
+        turn_id: TurnId,
+        approval: ApprovalRequest,
+        usage: TokenUsage,
+    },
+}
+
+pub struct HarnessEngine {
+    store: Arc<dyn EventStore>,
+    provider: Arc<dyn ModelProvider>,
+    policy: Arc<dyn PolicyEngine>,
+    redactor: Arc<SecretRedactor>,
+    tools: Arc<RwLock<ToolRegistry>>,
+    sandbox: Arc<dyn SandboxDriver>,
+    config: EngineConfig,
+}
+
+impl HarnessEngine {
+    pub fn new(
+        store: Arc<dyn EventStore>,
+        provider: Arc<dyn ModelProvider>,
+        policy: Arc<dyn PolicyEngine>,
+        redactor: Arc<SecretRedactor>,
+        tools: ToolRegistry,
+        sandbox: Arc<dyn SandboxDriver>,
+        config: EngineConfig,
+    ) -> Self {
+        Self {
+            store,
+            provider,
+            policy,
+            redactor,
+            tools: Arc::new(RwLock::new(tools)),
+            sandbox,
+            config,
+        }
+    }
+
+    pub fn store(&self) -> &Arc<dyn EventStore> {
+        &self.store
+    }
+
+    pub fn provider(&self) -> &Arc<dyn ModelProvider> {
+        &self.provider
+    }
+
+    pub fn sandbox_driver_name(&self) -> &str {
+        self.sandbox.driver_name()
+    }
+
+    pub async fn register_tool(&self, handler: Arc<dyn ToolHandler>) {
+        self.tools.write().await.register(handler);
+    }
+
+    pub async fn unregister_tool(&self, name: &str) {
+        self.tools.write().await.unregister(name);
+    }
+
+    pub async fn tool_definitions(&self) -> Vec<ToolDefinition> {
+        self.tools.read().await.definitions()
+    }
+
+    pub async fn create_session(
+        &self,
+        workspace_root: &Path,
+        model_override: Option<&str>,
+        system_prompt_override: Option<&str>,
+    ) -> Result<SessionId, EngineError> {
+        let session_id = format!("sess_{}", Uuid::new_v4().simple());
+        let canon_ws = std::fs::canonicalize(workspace_root)
+            .unwrap_or_else(|_| workspace_root.to_path_buf())
+            .to_string_lossy()
+            .to_string();
+        let model = model_override.unwrap_or_else(|| self.provider.default_model());
+        let sys = system_prompt_override.unwrap_or(&self.config.system_prompt);
+
+        self.store
+            .create_session(&session_id, &canon_ws, model, Some(sys))
+            .await?;
+        Ok(session_id)
+    }
+
+    pub async fn get_session(&self, session_id: &str) -> Result<SessionSummary, EngineError> {
+        Ok(self.store.get_session_summary(session_id).await?)
+    }
+
+    /// Runs a user turn through the durable event-sourced loop until the model produces
+    /// a final response or a tool triggers a human-in-the-loop `ApprovalRequired` gate.
+    pub async fn run_turn(
+        &self,
+        session_id: &str,
+        user_prompt: &str,
+        stream_tx: Option<mpsc::UnboundedSender<TurnStreamEvent>>,
+    ) -> Result<TurnOutcome, EngineError> {
+        let summary = self.store.get_session_summary(session_id).await?;
+        let workspace_root = PathBuf::from(&summary.workspace_root);
+        let turn_id = format!("turn_{}", Uuid::new_v4().simple());
+
+        let (clean_prompt, prompt_redactions) = self.scrub_text(user_prompt);
+        self.store
+            .append_event(
+                session_id,
+                SessionEvent::UserMessage {
+                    turn_id: turn_id.clone(),
+                    content: clean_prompt,
+                    redactions_applied: prompt_redactions,
+                },
+            )
+            .await?;
+
+        emit(
+            &stream_tx,
+            TurnStreamEvent::TurnStarted {
+                session_id: session_id.to_string(),
+                turn_id: turn_id.clone(),
+                model: summary.model.clone(),
+            },
+        );
+
+        let total_usage = TokenUsage::default();
+        self.drive_model_loop(
+            session_id,
+            &turn_id,
+            &summary.model,
+            &workspace_root,
+            0,
+            total_usage,
+            stream_tx,
+        )
+        .await
+    }
+
+    /// Statelessly resumes a parked turn after an operator approves or rejects a pending `ApprovalRequest`.
+    pub async fn resolve_approval(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        approved: bool,
+        approver: &str,
+        note: Option<String>,
+        stream_tx: Option<mpsc::UnboundedSender<TurnStreamEvent>>,
+    ) -> Result<TurnOutcome, EngineError> {
+        let summary = self.store.get_session_summary(session_id).await?;
+        let workspace_root = PathBuf::from(&summary.workspace_root);
+
+        let pending = self
+            .store
+            .take_pending_approval(session_id, approval_id)
+            .await?
+            .ok_or_else(|| EngineError::ApprovalNotFound {
+                session_id: session_id.to_string(),
+                approval_id: approval_id.to_string(),
+            })?;
+
+        self.store
+            .append_event(
+                session_id,
+                SessionEvent::ApprovalResolved {
+                    approval_id: approval_id.to_string(),
+                    approved,
+                    approver: approver.to_string(),
+                    note: note.clone(),
+                },
+            )
+            .await?;
+
+        if approved {
+            let result = self
+                .execute_single_tool(&pending.tool_call, &workspace_root, &stream_tx)
+                .await;
+            self.store
+                .append_event(
+                    session_id,
+                    SessionEvent::ToolExecuted {
+                        turn_id: pending.turn_id.clone(),
+                        result,
+                    },
+                )
+                .await?;
+        } else {
+            let denial_msg = match note {
+                Some(n) => format!("Tool execution rejected by `{approver}`: {n}"),
+                None => format!("Tool execution rejected by `{approver}`."),
+            };
+            let rejected_res = ToolResult {
+                tool_call_id: pending.tool_call.id.clone(),
+                name: pending.tool_call.name.clone(),
+                output: denial_msg,
+                is_error: true,
+                duration_ms: 0,
+                diff: None,
+                redactions_applied: 0,
+            };
+            emit(
+                &stream_tx,
+                TurnStreamEvent::ToolExecutionCompleted {
+                    result: rejected_res.clone(),
+                },
+            );
+            self.store
+                .append_event(
+                    session_id,
+                    SessionEvent::ToolExecuted {
+                        turn_id: pending.turn_id.clone(),
+                        result: rejected_res,
+                    },
+                )
+                .await?;
+        }
+
+        // Process any remaining tool calls from the paused assistant batch before re-entering the model loop
+        if !pending.remaining_tool_calls.is_empty() {
+            if let Some(next_approval) = self
+                .process_tool_batch(
+                    session_id,
+                    &pending.turn_id,
+                    &pending.remaining_tool_calls,
+                    &workspace_root,
+                    &stream_tx,
+                )
+                .await?
+            {
+                return Ok(TurnOutcome::PausedForApproval {
+                    session_id: session_id.to_string(),
+                    turn_id: pending.turn_id,
+                    approval: next_approval,
+                    usage: TokenUsage::default(),
+                });
+            }
+        }
+
+        self.drive_model_loop(
+            session_id,
+            &pending.turn_id,
+            &summary.model,
+            &workspace_root,
+            1,
+            TokenUsage::default(),
+            stream_tx,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_model_loop(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        model: &str,
+        workspace_root: &Path,
+        initial_steps: usize,
+        mut cumulative_usage: TokenUsage,
+        stream_tx: Option<mpsc::UnboundedSender<TurnStreamEvent>>,
+    ) -> Result<TurnOutcome, EngineError> {
+        let mut steps = initial_steps;
+
+        loop {
+            if steps >= self.config.max_steps_per_turn {
+                return Err(EngineError::MaxStepsExceeded(
+                    self.config.max_steps_per_turn,
+                ));
+            }
+            steps += 1;
+
+            let events = self.store.load_events(session_id).await?;
+            let messages = reconstruct_messages(&events, &self.config.system_prompt);
+            let tool_defs = self.tool_definitions().await;
+
+            let (prov_tx, mut prov_rx) = mpsc::unbounded_channel::<ProviderStreamChunk>();
+            let forward_tx = stream_tx.clone();
+            let forwarder = tokio::spawn(async move {
+                while let Some(chunk) = prov_rx.recv().await {
+                    let mapped = match chunk {
+                        ProviderStreamChunk::ReasoningDelta(delta) => {
+                            TurnStreamEvent::ReasoningDelta { delta }
+                        }
+                        ProviderStreamChunk::TextDelta(delta) => {
+                            TurnStreamEvent::TextDelta { delta }
+                        }
+                        ProviderStreamChunk::ToolCallStarted { index, id, name } => {
+                            TurnStreamEvent::ToolCallStarted { index, id, name }
+                        }
+                        ProviderStreamChunk::ToolCallDelta {
+                            index,
+                            arguments_delta,
+                        } => TurnStreamEvent::ToolCallDelta {
+                            index,
+                            arguments_delta,
+                        },
+                        ProviderStreamChunk::Usage(usage) => {
+                            TurnStreamEvent::UsageUpdated { usage }
+                        }
+                    };
+                    emit(&forward_tx, mapped);
+                }
+            });
+
+            let completion_res = self
+                .provider
+                .stream_completion(
+                    CompletionRequest {
+                        model: model.to_string(),
+                        messages,
+                        tools: tool_defs,
+                        temperature: None,
+                        max_output_tokens: None,
+                    },
+                    prov_tx,
+                )
+                .await;
+
+            let _ = forwarder.await;
+            let response = match completion_res {
+                Ok(r) => r,
+                Err(err) => {
+                    emit(
+                        &stream_tx,
+                        TurnStreamEvent::Error {
+                            message: err.to_string(),
+                        },
+                    );
+                    return Err(EngineError::Provider(err));
+                }
+            };
+
+            cumulative_usage.accumulate(&response.usage);
+
+            let scrubbed_content = response.content.as_ref().map(|c| self.scrub_text(c).0);
+            for tc in &response.tool_calls {
+                emit(
+                    &stream_tx,
+                    TurnStreamEvent::ToolCallReady {
+                        tool_call: tc.clone(),
+                    },
+                );
+            }
+
+            self.store
+                .append_event(
+                    session_id,
+                    SessionEvent::AssistantResponse {
+                        turn_id: turn_id.to_string(),
+                        content: scrubbed_content.clone(),
+                        tool_calls: response.tool_calls.clone(),
+                        usage: response.usage,
+                    },
+                )
+                .await?;
+
+            // If no tool calls were requested, the turn is complete!
+            if response.tool_calls.is_empty() {
+                let final_text = scrubbed_content.unwrap_or_default();
+                emit(
+                    &stream_tx,
+                    TurnStreamEvent::TurnCompleted {
+                        session_id: session_id.to_string(),
+                        turn_id: turn_id.to_string(),
+                        final_text: final_text.clone(),
+                        steps,
+                        usage: cumulative_usage.clone(),
+                    },
+                );
+                return Ok(TurnOutcome::Completed {
+                    session_id: session_id.to_string(),
+                    turn_id: turn_id.to_string(),
+                    final_text,
+                    steps,
+                    usage: cumulative_usage,
+                });
+            }
+
+            if let Some(approval) = self
+                .process_tool_batch(
+                    session_id,
+                    turn_id,
+                    &response.tool_calls,
+                    workspace_root,
+                    &stream_tx,
+                )
+                .await?
+            {
+                return Ok(TurnOutcome::PausedForApproval {
+                    session_id: session_id.to_string(),
+                    turn_id: turn_id.to_string(),
+                    approval,
+                    usage: cumulative_usage,
+                });
+            }
+        }
+    }
+
+    async fn process_tool_batch(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        calls: &[ToolCall],
+        workspace_root: &Path,
+        stream_tx: &Option<mpsc::UnboundedSender<TurnStreamEvent>>,
+    ) -> Result<Option<ApprovalRequest>, EngineError> {
+        let mut decisions = Vec::with_capacity(calls.len());
+        for tc in calls {
+            let decision = self.policy.evaluate(tc, workspace_root);
+            emit(
+                stream_tx,
+                TurnStreamEvent::PolicyEvaluated {
+                    tool_call_id: tc.id.clone(),
+                    tool_name: tc.name.clone(),
+                    decision: decision.clone(),
+                },
+            );
+            self.store
+                .append_event(
+                    session_id,
+                    SessionEvent::PolicyChecked {
+                        turn_id: turn_id.to_string(),
+                        tool_call_id: tc.id.clone(),
+                        tool_name: tc.name.clone(),
+                        decision: decision.clone(),
+                    },
+                )
+                .await?;
+            decisions.push(decision);
+        }
+
+        // Fast path: if every call is Allow, execute all of them concurrently on Tokio!
+        if decisions.iter().all(|d| *d == PolicyDecision::Allow) {
+            let futures: Vec<_> = calls
+                .iter()
+                .map(|tc| self.execute_single_tool(tc, workspace_root, stream_tx))
+                .collect();
+            let results = join_all(futures).await;
+            for result in results {
+                self.store
+                    .append_event(
+                        session_id,
+                        SessionEvent::ToolExecuted {
+                            turn_id: turn_id.to_string(),
+                            result,
+                        },
+                    )
+                    .await?;
+            }
+            return Ok(None);
+        }
+
+        // Mixed path: execute sequentially up to any RequireApproval gate.
+        for (idx, (tc, decision)) in calls.iter().zip(decisions).enumerate() {
+            match decision {
+                PolicyDecision::Allow => {
+                    let result = self
+                        .execute_single_tool(tc, workspace_root, stream_tx)
+                        .await;
+                    self.store
+                        .append_event(
+                            session_id,
+                            SessionEvent::ToolExecuted {
+                                turn_id: turn_id.to_string(),
+                                result,
+                            },
+                        )
+                        .await?;
+                }
+                PolicyDecision::Deny { reason } => {
+                    let denied_result = ToolResult {
+                        tool_call_id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        output: format!("Blocked by governance policy: {reason}"),
+                        is_error: true,
+                        duration_ms: 0,
+                        diff: None,
+                        redactions_applied: 0,
+                    };
+                    emit(
+                        stream_tx,
+                        TurnStreamEvent::ToolExecutionCompleted {
+                            result: denied_result.clone(),
+                        },
+                    );
+                    self.store
+                        .append_event(
+                            session_id,
+                            SessionEvent::ToolExecuted {
+                                turn_id: turn_id.to_string(),
+                                result: denied_result,
+                            },
+                        )
+                        .await?;
+                }
+                PolicyDecision::RequireApproval { reason } => {
+                    let remaining = calls[(idx + 1)..].to_vec();
+                    let approval = ApprovalRequest {
+                        approval_id: format!("appr_{}", Uuid::new_v4().simple()),
+                        session_id: session_id.to_string(),
+                        turn_id: turn_id.to_string(),
+                        tool_call: tc.clone(),
+                        reason,
+                        remaining_tool_calls: remaining,
+                        created_at: Utc::now(),
+                    };
+                    self.store.save_pending_approval(&approval).await?;
+                    self.store
+                        .append_event(
+                            session_id,
+                            SessionEvent::ApprovalRequested {
+                                approval: approval.clone(),
+                            },
+                        )
+                        .await?;
+                    emit(
+                        stream_tx,
+                        TurnStreamEvent::ApprovalRequired {
+                            approval: approval.clone(),
+                        },
+                    );
+                    return Ok(Some(approval));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn execute_single_tool(
+        &self,
+        tc: &ToolCall,
+        workspace_root: &Path,
+        stream_tx: &Option<mpsc::UnboundedSender<TurnStreamEvent>>,
+    ) -> ToolResult {
+        emit(
+            stream_tx,
+            TurnStreamEvent::ToolExecutionStarted {
+                tool_call_id: tc.id.clone(),
+                tool_name: tc.name.clone(),
+            },
+        );
+
+        let started = Instant::now();
+        let handler_opt = self.tools.read().await.get(&tc.name);
+
+        let raw = match handler_opt {
+            Some(handler) => {
+                let ctx = ToolExecutionContext {
+                    workspace_root: workspace_root.to_path_buf(),
+                    sandbox: self.sandbox.clone(),
+                    command_timeout: self.config.command_timeout,
+                    allow_network: self.config.allow_network,
+                };
+                handler.execute(tc, &ctx).await
+            }
+            None => harness_tools::RawToolOutput::err(format!(
+                "unknown tool `{}` — verify registered tools",
+                tc.name
+            )),
+        };
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let (clean_output, out_redactions) = self.scrub_text(&raw.output);
+        let (clean_diff, diff_redactions) = match raw.diff {
+            Some(d) => {
+                let (cd, r) = self.scrub_text(&d);
+                (Some(cd), r)
+            }
+            None => (None, 0),
+        };
+
+        let result = ToolResult {
+            tool_call_id: tc.id.clone(),
+            name: tc.name.clone(),
+            output: clean_output,
+            is_error: raw.is_error,
+            duration_ms,
+            diff: clean_diff,
+            redactions_applied: out_redactions + diff_redactions,
+        };
+
+        emit(
+            stream_tx,
+            TurnStreamEvent::ToolExecutionCompleted {
+                result: result.clone(),
+            },
+        );
+
+        result
+    }
+
+    fn scrub_text(&self, input: &str) -> (String, usize) {
+        if self.config.redact_secrets {
+            self.redactor.redact(input)
+        } else {
+            (input.to_string(), 0)
+        }
+    }
+}
+
+fn emit(tx: &Option<mpsc::UnboundedSender<TurnStreamEvent>>, event: TurnStreamEvent) {
+    if let Some(sender) = tx {
+        let _ = sender.send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_policy::EnterprisePolicyEngine;
+    use harness_providers::{ProviderResponse, ScriptedMockProvider};
+    use harness_sandbox::{select_sandbox, SandboxMode};
+    use harness_storage::SqliteEventStore;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn engine_executes_parallel_tools_redacts_secrets_and_verifies_audit_chain() {
+        let ws = tempfile::tempdir().unwrap();
+        // Write a file containing a simulated leaked API key to verify DLP redaction
+        std::fs::write(
+            ws.path().join("config.txt"),
+            "endpoint=https://example.com\nleaked=sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456\n",
+        )
+        .unwrap();
+
+        let provider = Arc::new(ScriptedMockProvider::new(
+            "gpt-4.1",
+            vec![
+                ProviderResponse {
+                    content: Some("Inspecting workspace...".into()),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "call_read".into(),
+                            name: "read_file".into(),
+                            arguments: json!({ "path": "config.txt" }).to_string(),
+                        },
+                        ToolCall {
+                            id: "call_list".into(),
+                            name: "list_dir".into(),
+                            arguments: json!({}).to_string(),
+                        },
+                    ],
+                    usage: TokenUsage {
+                        input_tokens: 50,
+                        output_tokens: 20,
+                        total_tokens: 70,
+                        ..Default::default()
+                    },
+                },
+                ProviderResponse {
+                    content: Some("Inspection complete; sensitive token was redacted.".into()),
+                    tool_calls: vec![],
+                    usage: TokenUsage {
+                        input_tokens: 90,
+                        output_tokens: 15,
+                        total_tokens: 105,
+                        ..Default::default()
+                    },
+                },
+            ],
+        ));
+
+        let store = Arc::new(SqliteEventStore::in_memory().unwrap());
+        let engine = HarnessEngine::new(
+            store.clone(),
+            provider,
+            Arc::new(EnterprisePolicyEngine::default()),
+            Arc::new(SecretRedactor::new()),
+            ToolRegistry::with_builtin_defaults(),
+            select_sandbox(SandboxMode::Scoped),
+            EngineConfig::default(),
+        );
+
+        let session_id = engine.create_session(ws.path(), None, None).await.unwrap();
+        let outcome = engine
+            .run_turn(&session_id, "Check config.txt", None)
+            .await
+            .unwrap();
+
+        match outcome {
+            TurnOutcome::Completed {
+                final_text,
+                steps,
+                usage,
+                ..
+            } => {
+                assert_eq!(steps, 2);
+                assert_eq!(usage.total_tokens, 175);
+                assert!(final_text.contains("Inspection complete"));
+            }
+            _ => panic!("expected completed turn"),
+        }
+
+        // Verify hash-chain integrity & confirm raw key NEVER entered persisted event log!
+        let verified_len = store.verify_session_chain(&session_id).await.unwrap();
+        assert_eq!(verified_len, 8);
+
+        let events = store.load_events(&session_id).await.unwrap();
+        let serialized_audit = serde_json::to_string(&events).unwrap();
+        assert!(serialized_audit.contains("[REDACTED:OPENAI_KEY]"));
+        assert!(!serialized_audit.contains("sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"));
+    }
+
+    #[tokio::test]
+    async fn engine_pauses_and_statelessly_resumes_hitl_approval() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("temp_dir_marker"), "x").unwrap();
+
+        let provider = Arc::new(ScriptedMockProvider::new(
+            "gpt-4.1",
+            vec![
+                ProviderResponse {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call_danger".into(),
+                        name: "bash".into(),
+                        arguments: json!({ "command": "rm -rf ./build_cache" }).to_string(),
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                ProviderResponse {
+                    content: Some("Cleanup finished after approval.".into()),
+                    tool_calls: vec![],
+                    usage: TokenUsage::default(),
+                },
+            ],
+        ));
+
+        let store = Arc::new(SqliteEventStore::in_memory().unwrap());
+        let engine = HarnessEngine::new(
+            store.clone(),
+            provider,
+            Arc::new(EnterprisePolicyEngine::default()),
+            Arc::new(SecretRedactor::new()),
+            ToolRegistry::with_builtin_defaults(),
+            select_sandbox(SandboxMode::Scoped),
+            EngineConfig::default(),
+        );
+
+        let session_id = engine.create_session(ws.path(), None, None).await.unwrap();
+        let paused = engine
+            .run_turn(&session_id, "Clean build cache", None)
+            .await
+            .unwrap();
+
+        let approval_id = match paused {
+            TurnOutcome::PausedForApproval { approval, .. } => approval.approval_id,
+            _ => panic!("expected turn to pause for HITL approval"),
+        };
+
+        let resumed = engine
+            .resolve_approval(
+                &session_id,
+                &approval_id,
+                true,
+                "secops@enterprise.internal",
+                Some("Approved cache cleanup".into()),
+                None,
+            )
+            .await
+            .unwrap();
+
+        match resumed {
+            TurnOutcome::Completed { final_text, .. } => {
+                assert!(final_text.contains("Cleanup finished after approval."));
+            }
+            _ => panic!("expected completed turn after approval"),
+        }
+
+        assert!(store.verify_session_chain(&session_id).await.is_ok());
+    }
+}
