@@ -480,6 +480,7 @@ pub fn reconstruct_messages(
             SessionEvent::AssistantResponse {
                 content,
                 tool_calls,
+                reasoning_items,
                 ..
             } => {
                 for (tc_id, tc_name) in pending_tool_calls.drain(..) {
@@ -495,7 +496,11 @@ pub fn reconstruct_messages(
                 for tc in tool_calls {
                     pending_tool_calls.push((tc.id.clone(), tc.name.clone()));
                 }
-                messages.push(Message::assistant(content.clone(), tool_calls.clone()));
+                messages.push(Message::assistant_with_reasoning(
+                    content.clone(),
+                    tool_calls.clone(),
+                    reasoning_items.clone(),
+                ));
             }
             SessionEvent::ToolExecuted { result, .. } => {
                 satisfied_ids.insert(result.tool_call_id.clone());
@@ -574,7 +579,9 @@ mod tests {
                         id: "call_orphan".into(),
                         name: "bash".into(),
                         arguments: "{}".into(),
+                        item_id: None,
                     }],
+                    reasoning_items: vec![],
                     usage: TokenUsage::default(),
                 },
             )

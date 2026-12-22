@@ -21,6 +21,49 @@ pub enum Role {
     Tool,
 }
 
+/// Reasoning effort tier normalized across OpenAI Responses and Chat Completions APIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
+}
+
+/// Summary block inside a Responses API `reasoning` item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningSummaryPart {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: String,
+}
+
+/// Opaque/encrypted reasoning item preserved across stateless `/v1/responses` tool turns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningItem {
+    pub id: String,
+    #[serde(default)]
+    pub summary: Vec<ReasoningSummaryPart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_content: Option<String>,
+}
+
 /// A normalized conversation message independent of any vendor LLM SDK.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -29,6 +72,8 @@ pub struct Message {
     pub content: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_items: Vec<ReasoningItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +86,7 @@ impl Message {
             role: Role::System,
             content: Some(content.into()),
             tool_calls: Vec::new(),
+            reasoning_items: Vec::new(),
             tool_call_id: None,
             name: None,
         }
@@ -51,6 +97,7 @@ impl Message {
             role: Role::User,
             content: Some(content.into()),
             tool_calls: Vec::new(),
+            reasoning_items: Vec::new(),
             tool_call_id: None,
             name: None,
         }
@@ -61,6 +108,22 @@ impl Message {
             role: Role::Assistant,
             content,
             tool_calls,
+            reasoning_items: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn assistant_with_reasoning(
+        content: Option<String>,
+        tool_calls: Vec<ToolCall>,
+        reasoning_items: Vec<ReasoningItem>,
+    ) -> Self {
+        Self {
+            role: Role::Assistant,
+            content,
+            tool_calls,
+            reasoning_items,
             tool_call_id: None,
             name: None,
         }
@@ -75,6 +138,7 @@ impl Message {
             role: Role::Tool,
             content: Some(content.into()),
             tool_calls: Vec::new(),
+            reasoning_items: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             name: Some(name.into()),
         }
@@ -112,6 +176,9 @@ pub struct ToolCall {
     pub name: String,
     /// Raw JSON object string (preserved verbatim for deterministic provider replay).
     pub arguments: String,
+    /// Optional provider output-item identifier (e.g. OpenAI Responses `fc_...` ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
 }
 
 impl ToolCall {
@@ -254,6 +321,8 @@ pub enum SessionEvent {
         turn_id: TurnId,
         content: Option<String>,
         tool_calls: Vec<ToolCall>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reasoning_items: Vec<ReasoningItem>,
         usage: TokenUsage,
     },
     PolicyChecked {

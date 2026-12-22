@@ -72,7 +72,7 @@ struct Cli {
         short,
         long,
         env = "HARNESS_MODEL",
-        default_value = "gpt-4.1",
+        default_value = "gpt-6.2-sol",
         global = true
     )]
     model: String,

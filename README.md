@@ -67,7 +67,7 @@ harness "Inspect the Rust workspace crates and summarize how policy redaction wo
 harness chat
 
 # Use OpenAI's /v1/responses API or choose a specific model
-harness --model gpt-4.1 --dialect openai-responses "Find all trait definitions using grep_search"
+harness --model gpt-6.2-sol --dialect openai-responses "Find all trait definitions using grep_search"
 ```
 
 Inside `harness chat`, use `/tools`, `/events`, `/verify` (live SHA-256 audit chain check), `/session`, or `/quit`.
