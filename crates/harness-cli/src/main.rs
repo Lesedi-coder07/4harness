@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use harness_core::{EngineConfig, HarnessEngine, TurnOutcome};
 use harness_policy::{EnterprisePolicyEngine, PolicyConfig, SecretRedactor};
-use harness_proto::{ApprovalRequest, PolicyDecision, ToolSource, TurnStreamEvent};
+use harness_proto::{
+    ApprovalRequest, PolicyDecision, ReasoningEffort, ToolSource, TurnStreamEvent,
+};
 use harness_providers::{ComposedHttpProvider, ModelProvider, OpenAiDialectKind};
 use harness_sandbox::{select_sandbox, SandboxMode, SeatbeltSandbox};
 use harness_storage::{EventStore, SqliteEventStore};
@@ -35,6 +37,29 @@ impl From<CliDialect> for OpenAiDialectKind {
         match d {
             CliDialect::OpenaiChat => OpenAiDialectKind::OpenaiChat,
             CliDialect::OpenaiResponses => OpenAiDialectKind::OpenaiResponses,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl From<CliReasoningEffort> for ReasoningEffort {
+    fn from(e: CliReasoningEffort) -> Self {
+        match e {
+            CliReasoningEffort::None => ReasoningEffort::None,
+            CliReasoningEffort::Minimal => ReasoningEffort::Minimal,
+            CliReasoningEffort::Low => ReasoningEffort::Low,
+            CliReasoningEffort::Medium => ReasoningEffort::Medium,
+            CliReasoningEffort::High => ReasoningEffort::High,
+            CliReasoningEffort::Xhigh => ReasoningEffort::Xhigh,
         }
     }
 }
@@ -77,9 +102,14 @@ struct Cli {
     )]
     model: String,
 
-    /// OpenAI wire dialect (`openai-chat` for /v1/chat/completions or `openai-responses` for /v1/responses).
+    /// OpenAI wire dialect (`openai-responses` for /v1/responses or `openai-chat` for /v1/chat/completions).
+    /// Defaults automatically to `openai-responses` on OpenAI and for reasoning models (`gpt-5+`, `gpt-6+`, `o3`, `o4`, `codex`).
     #[arg(long, env = "HARNESS_OPENAI_DIALECT", value_enum, global = true)]
     dialect: Option<CliDialect>,
+
+    /// Optional reasoning effort tier (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`).
+    #[arg(long, env = "HARNESS_REASONING_EFFORT", value_enum, global = true)]
+    reasoning_effort: Option<CliReasoningEffort>,
 
     /// Override provider base URL (defaults to `https://api.openai.com/v1`).
     #[arg(long, env = "OPENAI_BASE_URL", global = true)]
@@ -302,11 +332,9 @@ fn resolve_dialect(cli: &Cli) -> OpenAiDialectKind {
     if let Some(d) = cli.dialect {
         return d.into();
     }
-    if cli.model.contains("codex") {
-        OpenAiDialectKind::OpenaiResponses
-    } else {
-        OpenAiDialectKind::OpenaiChat
-    }
+    let env_base = std::env::var("OPENAI_BASE_URL").ok();
+    let base_url = cli.base_url.as_deref().or(env_base.as_deref());
+    OpenAiDialectKind::auto_for_endpoint(&cli.model, base_url)
 }
 
 fn build_live_engine(cli: &Cli, db_path: &Path) -> Result<Arc<HarnessEngine>> {
@@ -330,6 +358,10 @@ fn build_live_engine(cli: &Cli, db_path: &Path) -> Result<Arc<HarnessEngine>> {
     let redactor = Arc::new(SecretRedactor::new());
     let tools = ToolRegistry::with_builtin_defaults();
     let sandbox = select_sandbox(cli.sandbox.into());
+    let engine_config = EngineConfig {
+        reasoning_effort: cli.reasoning_effort.map(Into::into),
+        ..EngineConfig::default()
+    };
 
     Ok(Arc::new(HarnessEngine::new(
         store,
@@ -338,7 +370,7 @@ fn build_live_engine(cli: &Cli, db_path: &Path) -> Result<Arc<HarnessEngine>> {
         redactor,
         tools,
         sandbox,
-        EngineConfig::default(),
+        engine_config,
     )))
 }
 
@@ -371,8 +403,13 @@ async fn execute_interactive_turn(
     }
 
     if let TurnOutcome::Completed { steps, usage, .. } = outcome {
+        let reasoning_note = if usage.reasoning_tokens > 0 {
+            format!(", reasoning={}", usage.reasoning_tokens)
+        } else {
+            String::new()
+        };
         println!(
-            "\n{DIM}── session={session_id} · steps={steps} · tokens={} (in={}, cached={}, out={}) ──{RESET}",
+            "\n{DIM}── session={session_id} · steps={steps} · tokens={} (in={}, cached={}, out={}{reasoning_note}) ──{RESET}",
             usage.total_tokens, usage.input_tokens, usage.cached_input_tokens, usage.output_tokens
         );
     }
@@ -648,8 +685,12 @@ fn run_doctor(cli: &Cli, workspace: &Path, db_path: &Path) -> Result<()> {
     }
 
     let dialect = resolve_dialect(cli);
+    let effort_label = cli
+        .reasoning_effort
+        .map(|e| format!(", reasoning_effort={}", ReasoningEffort::from(e).as_str()))
+        .unwrap_or_default();
     println!(
-        "  {GREEN}✓{RESET} Model & Dialect: {} ({dialect:?})",
+        "  {GREEN}✓{RESET} Model & Dialect: {} ({dialect:?}{effort_label})",
         cli.model
     );
     println!(
@@ -664,4 +705,35 @@ fn run_doctor(cli: &Cli, workspace: &Path, db_path: &Path) -> Result<()> {
     println!("  {GREEN}✓{RESET} SQLite WAL DB:   {}", db_path.display());
     println!("  {GREEN}✓{RESET} Workspace Root:  {}", workspace.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_cli_uses_responses_dialect_for_gpt_6_models() {
+        let cli = Cli::try_parse_from(["harness"]).unwrap();
+        assert_eq!(cli.model, "gpt-6.2-sol");
+        assert_eq!(resolve_dialect(&cli), OpenAiDialectKind::OpenaiResponses);
+    }
+
+    #[test]
+    fn cli_parses_reasoning_effort_and_explicit_dialect() {
+        let cli = Cli::try_parse_from([
+            "harness",
+            "--model",
+            "gpt-6.2-sol",
+            "--reasoning-effort",
+            "high",
+            "--dialect",
+            "openai-responses",
+        ])
+        .unwrap();
+        assert_eq!(resolve_dialect(&cli), OpenAiDialectKind::OpenaiResponses);
+        assert_eq!(
+            cli.reasoning_effort.map(ReasoningEffort::from),
+            Some(ReasoningEffort::High)
+        );
+    }
 }

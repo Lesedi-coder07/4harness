@@ -12,8 +12,8 @@ use chrono::Utc;
 use futures_util::future::join_all;
 use harness_policy::{PolicyEngine, SecretRedactor};
 use harness_proto::{
-    ApprovalRequest, PolicyDecision, SessionEvent, SessionId, SessionSummary, TokenUsage, ToolCall,
-    ToolDefinition, ToolResult, TurnId, TurnStreamEvent,
+    ApprovalRequest, PolicyDecision, ReasoningEffort, SessionEvent, SessionId, SessionSummary,
+    TokenUsage, ToolCall, ToolDefinition, ToolResult, TurnId, TurnStreamEvent,
 };
 use harness_providers::{CompletionRequest, ModelProvider, ProviderError, ProviderStreamChunk};
 use harness_sandbox::SandboxDriver;
@@ -53,6 +53,8 @@ pub struct EngineConfig {
     pub command_timeout: Duration,
     pub allow_network: bool,
     pub redact_secrets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl Default for EngineConfig {
@@ -63,6 +65,7 @@ impl Default for EngineConfig {
             command_timeout: Duration::from_secs(60),
             allow_network: true,
             redact_secrets: true,
+            reasoning_effort: None,
         }
     }
 }
@@ -383,6 +386,7 @@ impl HarnessEngine {
                         tools: tool_defs,
                         temperature: None,
                         max_output_tokens: None,
+                        reasoning_effort: self.config.reasoning_effort,
                     },
                     prov_tx,
                 )
@@ -421,6 +425,7 @@ impl HarnessEngine {
                         turn_id: turn_id.to_string(),
                         content: scrubbed_content.clone(),
                         tool_calls: response.tool_calls.clone(),
+                        reasoning_items: response.reasoning_items.clone(),
                         usage: response.usage,
                     },
                 )
@@ -706,13 +711,16 @@ mod tests {
                             id: "call_read".into(),
                             name: "read_file".into(),
                             arguments: json!({ "path": "config.txt" }).to_string(),
+                            item_id: None,
                         },
                         ToolCall {
                             id: "call_list".into(),
                             name: "list_dir".into(),
                             arguments: json!({}).to_string(),
+                            item_id: None,
                         },
                     ],
+                    reasoning_items: vec![],
                     usage: TokenUsage {
                         input_tokens: 50,
                         output_tokens: 20,
@@ -723,6 +731,7 @@ mod tests {
                 ProviderResponse {
                     content: Some("Inspection complete; sensitive token was redacted.".into()),
                     tool_calls: vec![],
+                    reasoning_items: vec![],
                     usage: TokenUsage {
                         input_tokens: 90,
                         output_tokens: 15,
@@ -788,12 +797,15 @@ mod tests {
                         id: "call_danger".into(),
                         name: "bash".into(),
                         arguments: json!({ "command": "rm -rf ./build_cache" }).to_string(),
+                        item_id: None,
                     }],
+                    reasoning_items: vec![],
                     usage: TokenUsage::default(),
                 },
                 ProviderResponse {
                     content: Some("Cleanup finished after approval.".into()),
                     tool_calls: vec![],
+                    reasoning_items: vec![],
                     usage: TokenUsage::default(),
                 },
             ],

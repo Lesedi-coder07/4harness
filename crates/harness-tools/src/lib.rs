@@ -835,6 +835,7 @@ mod tests {
                         "content": "pub fn greet() -> &'static str {\n    \"hello v0\"\n}\n"
                     })
                     .to_string(),
+                    item_id: None,
                 },
                 &ctx,
             )
@@ -856,6 +857,7 @@ mod tests {
                         "new_string": "\"hello enterprise harness\""
                     })
                     .to_string(),
+                    item_id: None,
                 },
                 &ctx,
             )
@@ -882,6 +884,7 @@ mod tests {
                         "glob": "*.rs"
                     })
                     .to_string(),
+                    item_id: None,
                 },
                 &ctx,
             )
@@ -898,6 +901,7 @@ mod tests {
                     id: "c4".into(),
                     name: "read_file".into(),
                     arguments: json!({ "path": "src/hello.rs" }).to_string(),
+                    item_id: None,
                 },
                 &ctx,
             )

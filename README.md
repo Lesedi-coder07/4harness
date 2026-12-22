@@ -66,8 +66,8 @@ harness "Inspect the Rust workspace crates and summarize how policy redaction wo
 # Or launch the interactive multi-turn REPL
 harness chat
 
-# Use OpenAI's /v1/responses API or choose a specific model
-harness --model gpt-6.2-sol --dialect openai-responses "Find all trait definitions using grep_search"
+# Choose a specific model or reasoning effort tier (/v1/responses is selected automatically on OpenAI)
+harness --model gpt-6.2-sol --reasoning-effort high "Find all trait definitions using grep_search"
 ```
 
 Inside `harness chat`, use `/tools`, `/events`, `/verify` (live SHA-256 audit chain check), `/session`, or `/quit`.

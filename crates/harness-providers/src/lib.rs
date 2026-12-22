@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use harness_proto::{Message, Role, TokenUsage, ToolCall, ToolDefinition};
+use harness_proto::{
+    Message, ReasoningEffort, ReasoningItem, ReasoningSummaryPart, Role, TokenUsage, ToolCall,
+    ToolDefinition,
+};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,9 +40,60 @@ pub struct CompletionRequest {
     pub model: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDefinition>,
-    /// Left `None` by default so reasoning models (`o3`, `o4-mini`, `gpt-5`) work seamlessly.
+    /// Left `None` by default so reasoning models (`o3`, `o4-mini`, `gpt-5`, `gpt-6`) work seamlessly.
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
+    /// Optional explicit reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`).
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// Returns `true` for OpenAI reasoning-first model families (`o1`, `o3`, `o4`, `gpt-5+`, `codex`,
+/// `computer-use`) that require `/v1/responses` for reasoning across tool turns and reject sampling
+/// parameters or unencrypted stateless reasoning replay on non-reasoning models (`gpt-4.1`, `gpt-4o`).
+pub fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+
+    if base.contains("-chat") {
+        return false;
+    }
+
+    if base.starts_with("o1")
+        || base.starts_with("o3")
+        || base.starts_with("o4")
+        || base.contains("codex")
+        || base.starts_with("computer-use")
+    {
+        return true;
+    }
+
+    if let Some(rest) = base.strip_prefix("gpt-") {
+        let major_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(major) = major_digits.parse::<u32>() {
+            return major >= 5;
+        }
+    }
+
+    false
+}
+
+fn is_official_openai_base_url(base_url: Option<&str>) -> bool {
+    match base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(url) => {
+            let lower = url.to_ascii_lowercase();
+            lower.contains("://api.openai.com") || lower.contains(".api.openai.com")
+        }
+    }
+}
+
+fn is_chat_reasoning_tools_conflict(status_code: u16, message: &str) -> bool {
+    if status_code != 400 {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("reasoning_effort")
+        && (lower.contains("function") || lower.contains("tool") || lower.contains("/v1/responses"))
 }
 
 /// Live streaming delta emitted by a provider during a turn.
@@ -60,10 +114,11 @@ pub enum ProviderStreamChunk {
 }
 
 /// Final assembled response from one model completion call.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProviderResponse {
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
+    pub reasoning_items: Vec<ReasoningItem>,
     pub usage: TokenUsage,
 }
 
@@ -403,8 +458,16 @@ impl WireDialect for OpenAiChatDialect {
             body.insert("tools".into(), Value::Array(tools));
         }
 
-        if let Some(temp) = req.temperature {
-            body.insert("temperature".into(), json!(temp));
+        let reasoning_active = is_openai_reasoning_model(&req.model)
+            && req.reasoning_effort != Some(ReasoningEffort::None);
+
+        if let Some(effort) = req.reasoning_effort {
+            body.insert("reasoning_effort".into(), json!(effort.as_str()));
+        }
+        if !reasoning_active {
+            if let Some(temp) = req.temperature {
+                body.insert("temperature".into(), json!(temp));
+            }
         }
         if let Some(max_toks) = req.max_output_tokens {
             body.insert("max_completion_tokens".into(), json!(max_toks));
@@ -421,6 +484,7 @@ impl WireDialect for OpenAiChatDialect {
 #[derive(Default)]
 struct PartialToolCall {
     id: String,
+    item_id: Option<String>,
     name: String,
     arguments: String,
 }
@@ -602,6 +666,7 @@ impl StreamAccumulator for ChatCompletionsAccumulator {
                 } else {
                     tc.arguments
                 },
+                item_id: tc.item_id,
             })
             .collect();
 
@@ -614,6 +679,7 @@ impl StreamAccumulator for ChatCompletionsAccumulator {
         Ok(ProviderResponse {
             content,
             tool_calls,
+            reasoning_items: Vec::new(),
             usage: self.usage,
         })
     }
@@ -641,6 +707,10 @@ impl WireDialect for OpenAiResponsesDialect {
     }
 
     fn build_request_body(&self, req: &CompletionRequest) -> Value {
+        let reasoning_capable = is_openai_reasoning_model(&req.model);
+        let reasoning_active =
+            reasoning_capable && req.reasoning_effort != Some(ReasoningEffort::None);
+
         let mut instructions_parts = Vec::new();
         let mut input_items = Vec::new();
 
@@ -660,6 +730,35 @@ impl WireDialect for OpenAiResponsesDialect {
                     }));
                 }
                 Role::Assistant => {
+                    let mut replayed_reasoning = false;
+                    if reasoning_active {
+                        for r in &m.reasoning_items {
+                            if let Some(enc) =
+                                r.encrypted_content.as_deref().filter(|s| !s.is_empty())
+                            {
+                                let summary: Vec<Value> = r
+                                    .summary
+                                    .iter()
+                                    .map(|part| {
+                                        json!({
+                                            "type": "summary_text",
+                                            "text": part.text,
+                                        })
+                                    })
+                                    .collect();
+                                let mut r_obj = serde_json::Map::new();
+                                r_obj.insert("type".into(), json!("reasoning"));
+                                if r.id.starts_with("rs_") {
+                                    r_obj.insert("id".into(), json!(r.id));
+                                }
+                                r_obj.insert("summary".into(), Value::Array(summary));
+                                r_obj.insert("encrypted_content".into(), json!(enc));
+                                input_items.push(Value::Object(r_obj));
+                                replayed_reasoning = true;
+                            }
+                        }
+                    }
+
                     if let Some(text) = &m.content {
                         if !text.is_empty() {
                             input_items.push(json!({
@@ -669,12 +768,19 @@ impl WireDialect for OpenAiResponsesDialect {
                         }
                     }
                     for tc in &m.tool_calls {
-                        input_items.push(json!({
-                            "type": "function_call",
-                            "call_id": tc.id,
-                            "name": tc.name,
-                            "arguments": tc.arguments,
-                        }));
+                        let mut fc_obj = serde_json::Map::new();
+                        fc_obj.insert("type".into(), json!("function_call"));
+                        if replayed_reasoning {
+                            if let Some(fc_id) =
+                                tc.item_id.as_deref().filter(|id| id.starts_with("fc_"))
+                            {
+                                fc_obj.insert("id".into(), json!(fc_id));
+                            }
+                        }
+                        fc_obj.insert("call_id".into(), json!(tc.id));
+                        fc_obj.insert("name".into(), json!(tc.name));
+                        fc_obj.insert("arguments".into(), json!(tc.arguments));
+                        input_items.push(Value::Object(fc_obj));
                     }
                 }
                 Role::Tool => {
@@ -690,7 +796,18 @@ impl WireDialect for OpenAiResponsesDialect {
         let mut body = serde_json::Map::new();
         body.insert("model".into(), json!(req.model));
         body.insert("input".into(), Value::Array(input_items));
+        body.insert("store".into(), json!(false));
         body.insert("stream".into(), json!(true));
+
+        if reasoning_active {
+            body.insert("include".into(), json!(["reasoning.encrypted_content"]));
+        }
+
+        if let Some(effort) = req.reasoning_effort {
+            if reasoning_capable || effort != ReasoningEffort::None {
+                body.insert("reasoning".into(), json!({ "effort": effort.as_str() }));
+            }
+        }
 
         if !instructions_parts.is_empty() {
             body.insert(
@@ -709,14 +826,17 @@ impl WireDialect for OpenAiResponsesDialect {
                         "name": t.name,
                         "description": t.description,
                         "parameters": t.parameters,
+                        "strict": false,
                     })
                 })
                 .collect();
             body.insert("tools".into(), Value::Array(tools));
         }
 
-        if let Some(temp) = req.temperature {
-            body.insert("temperature".into(), json!(temp));
+        if !reasoning_active {
+            if let Some(temp) = req.temperature {
+                body.insert("temperature".into(), json!(temp));
+            }
         }
         if let Some(max_toks) = req.max_output_tokens {
             body.insert("max_output_tokens".into(), json!(max_toks));
@@ -734,8 +854,143 @@ impl WireDialect for OpenAiResponsesDialect {
 struct ResponsesAccumulator {
     text: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
+    reasoning_items: BTreeMap<usize, ReasoningItem>,
     item_id_to_index: BTreeMap<String, usize>,
     usage: TokenUsage,
+}
+
+fn parse_reasoning_item(item: &Value) -> Option<ReasoningItem> {
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let encrypted_content = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let summary = item
+        .get("summary")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|part| {
+                    let text = part.get("text").and_then(Value::as_str)?;
+                    let kind = part
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("summary_text");
+                    Some(ReasoningSummaryPart {
+                        kind: kind.to_string(),
+                        text: text.to_string(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    if id.is_empty() && encrypted_content.is_none() && summary.is_empty() {
+        return None;
+    }
+
+    Some(ReasoningItem {
+        id,
+        summary,
+        encrypted_content,
+    })
+}
+
+fn extract_message_item_text(item: &Value) -> String {
+    let mut out = String::new();
+    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+        for part in parts {
+            let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(kind, "output_text" | "text" | "refusal") {
+                if let Some(t) = part
+                    .get("text")
+                    .or_else(|| part.get("refusal"))
+                    .and_then(Value::as_str)
+                {
+                    out.push_str(t);
+                }
+            }
+        }
+    }
+    out
+}
+
+impl ResponsesAccumulator {
+    fn ingest_output_item(&mut self, output_index: usize, item: &Value) {
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => {
+                let item_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let Some(ref id) = item_id {
+                    self.item_id_to_index.insert(id.clone(), output_index);
+                }
+                let entry = self.tool_calls.entry(output_index).or_default();
+                if entry.item_id.is_none() {
+                    entry.item_id = item_id;
+                }
+                if let Some(call_id) = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    entry.id = call_id.to_string();
+                }
+                if let Some(name) = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    entry.name = name.to_string();
+                }
+                if entry.arguments.is_empty() {
+                    if let Some(args) = item
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry.arguments = args.to_string();
+                    }
+                }
+            }
+            Some("reasoning") => {
+                if let Some(parsed) = parse_reasoning_item(item) {
+                    let entry =
+                        self.reasoning_items
+                            .entry(output_index)
+                            .or_insert_with(|| ReasoningItem {
+                                id: parsed.id.clone(),
+                                summary: Vec::new(),
+                                encrypted_content: None,
+                            });
+                    if !parsed.id.is_empty() {
+                        entry.id = parsed.id;
+                    }
+                    if !parsed.summary.is_empty() {
+                        entry.summary = parsed.summary;
+                    }
+                    if parsed.encrypted_content.is_some() {
+                        entry.encrypted_content = parsed.encrypted_content;
+                    }
+                }
+            }
+            Some("message") if self.text.is_empty() => {
+                let fallback_text = extract_message_item_text(item);
+                if !fallback_text.is_empty() {
+                    self.text = fallback_text;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl StreamAccumulator for ResponsesAccumulator {
@@ -759,7 +1014,7 @@ impl StreamAccumulator for ResponsesAccumulator {
             .unwrap_or("");
 
         match event_type {
-            "response.output_text.delta" => {
+            "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
                     if !delta.is_empty() {
                         self.text.push_str(delta);
@@ -767,7 +1022,7 @@ impl StreamAccumulator for ResponsesAccumulator {
                     }
                 }
             }
-            "response.reasoning_summary_text.delta" => {
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
                     if !delta.is_empty() {
                         let _ =
@@ -781,38 +1036,16 @@ impl StreamAccumulator for ResponsesAccumulator {
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as usize;
                 if let Some(item) = payload.get("item") {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let item_id = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let call_id = item
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&item_id)
-                            .to_string();
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        if !item_id.is_empty() {
-                            self.item_id_to_index.insert(item_id, output_index);
+                    let item_type = item.get("type").and_then(Value::as_str);
+                    self.ingest_output_item(output_index, item);
+                    if item_type == Some("function_call") {
+                        if let Some(tc) = self.tool_calls.get(&output_index) {
+                            let _ = chunk_tx.send(ProviderStreamChunk::ToolCallStarted {
+                                index: output_index,
+                                id: tc.id.clone(),
+                                name: tc.name.clone(),
+                            });
                         }
-                        self.tool_calls.insert(
-                            output_index,
-                            PartialToolCall {
-                                id: call_id.clone(),
-                                name: name.clone(),
-                                arguments: String::new(),
-                            },
-                        );
-                        let _ = chunk_tx.send(ProviderStreamChunk::ToolCallStarted {
-                            index: output_index,
-                            id: call_id,
-                            name,
-                        });
                     }
                 }
             }
@@ -840,29 +1073,43 @@ impl StreamAccumulator for ResponsesAccumulator {
                     }
                 }
             }
+            "response.function_call_arguments.done" => {
+                let output_index = payload
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize)
+                    .or_else(|| {
+                        payload
+                            .get("item_id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| self.item_id_to_index.get(id).copied())
+                    })
+                    .unwrap_or(0);
+                let entry = self.tool_calls.entry(output_index).or_default();
+                if entry.arguments.is_empty() {
+                    if let Some(args) = payload.get("arguments").and_then(Value::as_str) {
+                        entry.arguments = args.to_string();
+                    }
+                }
+            }
             "response.output_item.done" => {
                 let output_index = payload
                     .get("output_index")
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as usize;
                 if let Some(item) = payload.get("item") {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let entry = self.tool_calls.entry(output_index).or_default();
-                        if let Some(call_id) = item.get("call_id").and_then(Value::as_str) {
-                            entry.id = call_id.to_string();
-                        }
-                        if let Some(name) = item.get("name").and_then(Value::as_str) {
-                            entry.name = name.to_string();
-                        }
-                        if entry.arguments.is_empty() {
-                            if let Some(args) = item.get("arguments").and_then(Value::as_str) {
-                                entry.arguments = args.to_string();
-                            }
-                        }
-                    }
+                    self.ingest_output_item(output_index, item);
                 }
             }
-            "response.completed" => {
+            "response.completed" | "response.incomplete" => {
+                if let Some(outputs) = payload
+                    .pointer("/response/output")
+                    .and_then(Value::as_array)
+                {
+                    for (idx, item) in outputs.iter().enumerate() {
+                        self.ingest_output_item(idx, item);
+                    }
+                }
                 if let Some(u) = payload.pointer("/response/usage") {
                     let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -894,6 +1141,7 @@ impl StreamAccumulator for ResponsesAccumulator {
                 let msg = payload
                     .pointer("/error/message")
                     .or_else(|| payload.pointer("/response/error/message"))
+                    .or_else(|| payload.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("unknown streaming error from OpenAI Responses API");
                 return Err(ProviderError::Api {
@@ -925,8 +1173,11 @@ impl StreamAccumulator for ResponsesAccumulator {
                 } else {
                     tc.arguments
                 },
+                item_id: tc.item_id.filter(|id| id.starts_with("fc_")),
             })
             .collect();
+
+        let reasoning_items: Vec<ReasoningItem> = self.reasoning_items.into_values().collect();
 
         let content = if self.text.is_empty() {
             None
@@ -937,6 +1188,7 @@ impl StreamAccumulator for ResponsesAccumulator {
         Ok(ProviderResponse {
             content,
             tool_calls,
+            reasoning_items,
             usage: self.usage,
         })
     }
@@ -953,6 +1205,24 @@ pub enum OpenAiDialectKind {
     OpenaiResponses,
 }
 
+impl OpenAiDialectKind {
+    /// Selects the optimal OpenAI wire dialect when none was explicitly pinned:
+    /// - Reasoning & Responses-first models (`gpt-5+`, `gpt-6+`, `o1`, `o3`, `o4`, `codex`) always
+    ///   default to `/v1/responses` (`OpenaiResponses`) so function tools and reasoning work
+    ///   together across tool turns without Chat Completions `reasoning_effort` HTTP 400 conflicts.
+    /// - Official OpenAI platform endpoints (`api.openai.com`) default to `/v1/responses`, which is
+    ///   OpenAI's recommended primary API across modern GPT and reasoning models.
+    /// - Third-party OpenAI-compatible gateways (`OPENAI_BASE_URL` pointing to vLLM, Ollama,
+    ///   LiteLLM, etc.) with non-reasoning model names default to `/v1/chat/completions`.
+    pub fn auto_for_endpoint(model: &str, base_url: Option<&str>) -> Self {
+        if is_openai_reasoning_model(model) || is_official_openai_base_url(base_url) {
+            Self::OpenaiResponses
+        } else {
+            Self::OpenaiChat
+        }
+    }
+}
+
 pub struct ComposedHttpProvider {
     name: String,
     base_url: String,
@@ -960,7 +1230,7 @@ pub struct ComposedHttpProvider {
     default_model: String,
     client: reqwest::Client,
     auth: Arc<dyn AuthStrategy>,
-    dialect: Arc<dyn WireDialect>,
+    dialect: RwLock<Arc<dyn WireDialect>>,
     max_retries: usize,
 }
 
@@ -986,7 +1256,7 @@ impl ComposedHttpProvider {
             default_model: default_model.into(),
             client,
             auth,
-            dialect,
+            dialect: RwLock::new(dialect),
             max_retries: 2,
         })
     }
@@ -1054,16 +1324,18 @@ impl ModelProvider for ComposedHttpProvider {
 
     async fn stream_completion(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
         chunk_tx: mpsc::UnboundedSender<ProviderStreamChunk>,
     ) -> Result<ProviderResponse, ProviderError> {
-        let url = self
-            .dialect
-            .endpoint_url(&self.base_url, self.api_version.as_deref());
-        let body = self.dialect.build_request_body(&request);
-
+        let mut active_dialect = self.dialect.read().await.clone();
+        let mut attempted_responses_upgrade = false;
+        let mut attempted_chat_effort_downgrade = false;
         let mut attempt = 0usize;
+
         let response = loop {
+            let url = active_dialect.endpoint_url(&self.base_url, self.api_version.as_deref());
+            let body = active_dialect.build_request_body(&request);
+
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             self.auth.apply_headers(&mut headers).await?;
@@ -1080,6 +1352,11 @@ impl ModelProvider for ComposedHttpProvider {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
+                        if attempted_responses_upgrade
+                            && active_dialect.dialect_name() == "openai-responses"
+                        {
+                            *self.dialect.write().await = active_dialect.clone();
+                        }
                         break resp;
                     }
 
@@ -1094,6 +1371,47 @@ impl ModelProvider for ComposedHttpProvider {
 
                     let raw_err = resp.text().await.unwrap_or_default();
                     let clean_msg = extract_api_error_message(&raw_err);
+
+                    // Self-heal if `/v1/chat/completions` was forced against a reasoning model
+                    // where function tools conflict with default `reasoning_effort`.
+                    if active_dialect.dialect_name() == "openai-chat"
+                        && !request.tools.is_empty()
+                        && is_chat_reasoning_tools_conflict(status_code, &clean_msg)
+                    {
+                        if !attempted_responses_upgrade {
+                            attempted_responses_upgrade = true;
+                            tracing::info!(
+                                model = %request.model,
+                                "Chat Completions rejected function tools with default reasoning_effort; upgrading request to /v1/responses"
+                            );
+                            active_dialect = Arc::new(OpenAiResponsesDialect);
+                            continue;
+                        }
+                        if !attempted_chat_effort_downgrade && request.reasoning_effort.is_none() {
+                            attempted_chat_effort_downgrade = true;
+                            request.reasoning_effort = Some(ReasoningEffort::None);
+                            continue;
+                        }
+                    }
+
+                    // If an older OpenAI-compatible gateway returned 404/405/501 when we tried
+                    // upgrading from Chat Completions to `/v1/responses`, fall back to Chat
+                    // Completions with `reasoning_effort: "none"`.
+                    if attempted_responses_upgrade
+                        && active_dialect.dialect_name() == "openai-responses"
+                        && matches!(status_code, 404 | 405 | 501)
+                        && !attempted_chat_effort_downgrade
+                        && request.reasoning_effort.is_none()
+                    {
+                        attempted_chat_effort_downgrade = true;
+                        tracing::info!(
+                            status = status_code,
+                            "gateway does not expose /v1/responses; falling back to /v1/chat/completions with reasoning_effort=none"
+                        );
+                        active_dialect = Arc::new(OpenAiChatDialect);
+                        request.reasoning_effort = Some(ReasoningEffort::None);
+                        continue;
+                    }
 
                     if retryable && attempt < self.max_retries {
                         attempt += 1;
@@ -1126,7 +1444,7 @@ impl ModelProvider for ComposedHttpProvider {
         };
 
         let mut decoder = SseDecoder::new();
-        let mut accumulator = self.dialect.new_stream_accumulator();
+        let mut accumulator = active_dialect.new_stream_accumulator();
         let mut byte_stream = response.bytes_stream();
 
         while let Some(next_bytes) = byte_stream.next().await {
@@ -1293,6 +1611,7 @@ mod tests {
                     tools: vec![],
                     temperature: None,
                     max_output_tokens: None,
+                    reasoning_effort: None,
                 },
                 tx,
             )
@@ -1362,6 +1681,7 @@ mod tests {
                     tools: vec![],
                     temperature: None,
                     max_output_tokens: None,
+                    reasoning_effort: None,
                 },
                 tx,
             )
@@ -1376,6 +1696,195 @@ mod tests {
             resp.tool_calls[0].arguments,
             "{\"pattern\":\"ModelProvider\"}"
         );
+        assert_eq!(resp.tool_calls[0].item_id.as_deref(), Some("fc_1"));
         assert_eq!(resp.usage.total_tokens, 125);
+    }
+
+    #[test]
+    fn reasoning_model_detection_and_dialect_resolution() {
+        assert!(is_openai_reasoning_model("gpt-6.2-sol"));
+        assert!(is_openai_reasoning_model("gpt-5"));
+        assert!(is_openai_reasoning_model("gpt-5.4-mini"));
+        assert!(is_openai_reasoning_model("o3"));
+        assert!(is_openai_reasoning_model("o4-mini"));
+        assert!(is_openai_reasoning_model("codex-mini-latest"));
+        assert!(!is_openai_reasoning_model("gpt-5-chat-latest"));
+        assert!(!is_openai_reasoning_model("gpt-4.1"));
+        assert!(!is_openai_reasoning_model("gpt-4o"));
+
+        // Reasoning models always resolve to /v1/responses regardless of base URL
+        assert_eq!(
+            OpenAiDialectKind::auto_for_endpoint("gpt-6.2-sol", None),
+            OpenAiDialectKind::OpenaiResponses
+        );
+        assert_eq!(
+            OpenAiDialectKind::auto_for_endpoint(
+                "gpt-6.2-sol",
+                Some("https://gateway.corp.internal/v1")
+            ),
+            OpenAiDialectKind::OpenaiResponses
+        );
+        // Official OpenAI base URL defaults to /v1/responses even for gpt-4.1
+        assert_eq!(
+            OpenAiDialectKind::auto_for_endpoint("gpt-4.1", None),
+            OpenAiDialectKind::OpenaiResponses
+        );
+        // Custom non-OpenAI base URL with non-reasoning model defaults to /v1/chat/completions
+        assert_eq!(
+            OpenAiDialectKind::auto_for_endpoint("llama-3.3-70b", Some("http://127.0.0.1:8000/v1")),
+            OpenAiDialectKind::OpenaiChat
+        );
+    }
+
+    #[test]
+    fn responses_dialect_preserves_encrypted_reasoning_across_stateless_tool_turns() {
+        let dialect = OpenAiResponsesDialect;
+        let assistant_msg = Message::assistant_with_reasoning(
+            None,
+            vec![ToolCall {
+                id: "call_42".into(),
+                name: "list_dir".into(),
+                arguments: "{}".into(),
+                item_id: Some("fc_abc".into()),
+            }],
+            vec![ReasoningItem {
+                id: "rs_xyz".into(),
+                summary: vec![ReasoningSummaryPart {
+                    kind: "summary_text".into(),
+                    text: "Inspecting workspace root".into(),
+                }],
+                encrypted_content: Some("gAAAA_encrypted_blob".into()),
+            }],
+        );
+        let req = CompletionRequest {
+            model: "gpt-6.2-sol".into(),
+            messages: vec![
+                Message::system("Sys"),
+                Message::user("Fix ASCII art"),
+                assistant_msg,
+                Message::tool_result("call_42", "list_dir", "README.md"),
+            ],
+            tools: vec![ToolDefinition {
+                name: "list_dir".into(),
+                description: "List files".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+                source: harness_proto::ToolSource::NativeRust,
+            }],
+            temperature: Some(0.7), // must be omitted when reasoning is active
+            max_output_tokens: None,
+            reasoning_effort: Some(ReasoningEffort::High),
+        };
+
+        let body = dialect.build_request_body(&req);
+        assert_eq!(body["store"], json!(false));
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(body["reasoning"], json!({ "effort": "high" }));
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["tools"][0]["strict"], json!(false));
+
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[1]["type"], "reasoning");
+        assert_eq!(input[1]["id"], "rs_xyz");
+        assert_eq!(input[1]["encrypted_content"], "gAAAA_encrypted_blob");
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[2]["id"], "fc_abc");
+        assert_eq!(input[2]["call_id"], "call_42");
+        assert_eq!(input[3]["type"], "function_call_output");
+
+        // Switching the same history to non-reasoning `gpt-4.1` strips encrypted reasoning & fc_ ID
+        let mut non_reasoning_req = req.clone();
+        non_reasoning_req.model = "gpt-4.1".into();
+        non_reasoning_req.reasoning_effort = None;
+        let nr_body = dialect.build_request_body(&non_reasoning_req);
+        assert!(nr_body.get("include").is_none());
+        assert!(nr_body.get("reasoning").is_none());
+        assert!(nr_body.get("temperature").is_some());
+        let nr_input = nr_body["input"].as_array().unwrap();
+        assert_eq!(nr_input.len(), 3);
+        assert_eq!(nr_input[1]["type"], "function_call");
+        assert!(nr_input[1].get("id").is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_dialect_auto_upgrades_to_responses_on_reasoning_effort_tool_conflict() {
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|| async move {
+                    axum::response::Response::builder()
+                        .status(400)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"error":{"message":"On this model, function tools conflict with the default 'reasoning_effort' in Chat Completions. For reasoning across tool turns, check whether /v1/responses supports your model and settings."}}"#,
+                        ))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(|| async move {
+                    let sse_payload = concat!(
+                        "event: response.output_item.added\n",
+                        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+                        "event: response.output_item.done\n",
+                        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"enc_123\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Thinking\"}]}}\n\n",
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Fixed via Responses API!\"}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":30,\"output_tokens\":12,\"total_tokens\":42,\"output_tokens_details\":{\"reasoning_tokens\":5}}}}\n\n"
+                    );
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse_payload))
+                        .unwrap()
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // Explicitly initialize with OpenaiChat to simulate legacy HARNESS_OPENAI_DIALECT=openai-chat
+        let provider = ComposedHttpProvider::openai_from_key(
+            "sk-test-unit-key",
+            "gpt-6.2-sol",
+            OpenAiDialectKind::OpenaiChat,
+            Some(format!("http://{addr}/v1")),
+        )
+        .unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let resp = provider
+            .stream_completion(
+                CompletionRequest {
+                    model: "gpt-6.2-sol".into(),
+                    messages: vec![Message::user("The ASCII art here is soo bad please fix!")],
+                    tools: vec![ToolDefinition {
+                        name: "read_file".into(),
+                        description: "Read file".into(),
+                        parameters: json!({"type": "object", "properties": {}}),
+                        source: harness_proto::ToolSource::NativeRust,
+                    }],
+                    temperature: None,
+                    max_output_tokens: None,
+                    reasoning_effort: None,
+                },
+                tx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.content.as_deref(), Some("Fixed via Responses API!"));
+        assert_eq!(resp.reasoning_items.len(), 1);
+        assert_eq!(resp.reasoning_items[0].id, "rs_1");
+        assert_eq!(
+            resp.reasoning_items[0].encrypted_content.as_deref(),
+            Some("enc_123")
+        );
+        assert_eq!(resp.usage.reasoning_tokens, 5);
     }
 }

@@ -6,7 +6,8 @@ default_profile = "default"
 [profiles.default]
 endpoint = "openai"
 model = "gpt-6.2-sol"
-dialect = "openai-chat" # "openai-chat" (/v1/chat/completions) or "openai-responses" (/v1/responses)
+dialect = "openai-responses" # "openai-responses" (/v1/responses, required for reasoning + tools) or "openai-chat" (/v1/chat/completions)
+# reasoning_effort = "medium" # Optional: "none", "minimal", "low", "medium", "high", or "xhigh"
 max_turns = 25
 
 [endpoints.openai]
