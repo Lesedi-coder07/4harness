@@ -35,12 +35,20 @@
 ### 1. Install the `4harness` Command
 
 ```bash
-./install.sh
+curl -fsSL https://github.com/Lesedi-coder07/4harness/releases/latest/download/install.sh | sh
 ```
 
-This runs `cargo install` to put `4harness` on your `PATH` (`~/.cargo/bin`), so you can launch it from **any directory** — no need to remember where the repo lives. It also creates a global config file at `~/.config/harness/.env` (override with `$HARNESS_HOME`). Re-run `./install.sh` after pulling updates; `./install.sh --uninstall` removes the binary.
+You do not need Rust. This downloads the release binary for macOS (Apple Silicon or Intel) or Linux (x86_64 or arm64), checks its SHA-256 checksum, and installs it to `~/.local/bin`. It also creates a global config file at `~/.config/harness/.env` (override with `$HARNESS_HOME`). Run it again to update.
 
-> Prefer not to install? `cargo build --release` outputs the binary to `./target/release/4harness`.
+| Setting | Effect |
+| :--- | :--- |
+| `HARNESS_VERSION=v0.1.0` | Install a specific release |
+| `HARNESS_INSTALL_DIR=/path` | Install somewhere other than `~/.local/bin` |
+| `HARNESS_DOWNLOAD_URL=https://...` | Download from an internal mirror of the release files |
+
+Set these on `sh`, not `curl`: `curl ... | HARNESS_VERSION=v0.1.0 sh`.
+
+From a checkout, `./install.sh --from-source` builds with Rust instead, and `./install.sh --uninstall` removes the binary.
 
 ### 2. Configure Your OpenAI API Key
 
