@@ -1,6 +1,8 @@
-//! `harness` — Single-binary Enterprise Agent Harness CLI, interactive REPL, and HTTP+SSE daemon.
+//! `harness` — Single-binary Enterprise Agent Harness CLI, interactive TUI, and HTTP+SSE daemon.
 
-use std::io::{self, BufRead, Write};
+mod tui;
+
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +14,9 @@ use harness_policy::{EnterprisePolicyEngine, PolicyConfig, SecretRedactor};
 use harness_proto::{
     ApprovalRequest, PolicyDecision, ReasoningEffort, ToolSource, TurnStreamEvent,
 };
-use harness_providers::{ComposedHttpProvider, ModelProvider, OpenAiDialectKind};
+use harness_providers::{
+    ComposedHttpProvider, DynamicBearerAuth, ModelProvider, OpenAiDialectKind,
+};
 use harness_sandbox::{select_sandbox, SandboxMode, SeatbeltSandbox};
 use harness_storage::{EventStore, SqliteEventStore};
 use harness_tools::ToolRegistry;
@@ -131,6 +135,10 @@ struct Cli {
     #[arg(short = 'y', long, global = true)]
     yes: bool,
 
+    /// Use the plain line-based REPL instead of the terminal UI.
+    #[arg(long, global = true)]
+    plain: bool,
+
     /// Direct one-shot prompt shortcut (`harness "explain this repository"`).
     #[arg(value_name = "PROMPT")]
     prompt: Option<String>,
@@ -194,20 +202,38 @@ enum SessionCommands {
 #[tokio::main]
 async fn main() -> Result<()> {
     load_env_files();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .with_target(false)
-        .init();
-
     let cli = Cli::parse();
+    let use_tui = !cli.plain
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && match &cli.command {
+            None => cli.prompt.is_none(),
+            Some(command) => matches!(command, Commands::Chat { .. }),
+        };
+    // Log lines would corrupt the TUI's repainted region, so it runs without a subscriber.
+    if !use_tui {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            )
+            .with_target(false)
+            .init();
+    }
+
     let workspace = resolve_workspace(cli.workspace.as_deref())?;
     let db_path = cli
         .db
         .clone()
         .unwrap_or_else(|| workspace.join(".harness").join("state.db"));
+
+    if use_tui {
+        let session = match &cli.command {
+            Some(Commands::Chat { session }) => session.clone(),
+            _ => None,
+        };
+        return run_tui(&cli, workspace, db_path, session).await;
+    }
 
     match (&cli.command, &cli.prompt) {
         (Some(Commands::Tools { json }), _) => {
@@ -353,6 +379,14 @@ fn build_live_engine(cli: &Cli, db_path: &Path) -> Result<Arc<HarnessEngine>> {
         )?),
     };
 
+    assemble_engine(cli, db_path, provider)
+}
+
+fn assemble_engine(
+    cli: &Cli,
+    db_path: &Path,
+    provider: Arc<dyn ModelProvider>,
+) -> Result<Arc<HarnessEngine>> {
     let store = Arc::new(SqliteEventStore::open(db_path)?);
     let policy = Arc::new(EnterprisePolicyEngine::new(PolicyConfig::default()));
     let redactor = Arc::new(SecretRedactor::new());
@@ -372,6 +406,48 @@ fn build_live_engine(cli: &Cli, db_path: &Path) -> Result<Arc<HarnessEngine>> {
         sandbox,
         engine_config,
     )))
+}
+
+/// Launch the terminal UI. It starts without an API key; `/key` can supply one.
+async fn run_tui(
+    cli: &Cli,
+    workspace: PathBuf,
+    db_path: PathBuf,
+    session: Option<String>,
+) -> Result<()> {
+    let auth = Arc::new(DynamicBearerAuth::new(
+        cli.api_key.clone(),
+        "OPENAI_API_KEY",
+    ));
+    let provider = Arc::new(ComposedHttpProvider::openai_dynamic(
+        auth.clone(),
+        &cli.model,
+        resolve_dialect(cli),
+        cli.base_url.clone(),
+    )?);
+    let engine = assemble_engine(cli, &db_path, provider.clone())?;
+    let resumed = session.is_some();
+    let session_id = match session {
+        Some(id) => id,
+        None => {
+            engine
+                .create_session(&workspace, Some(&cli.model), None)
+                .await?
+        }
+    };
+    tui::run(tui::TuiOptions {
+        engine,
+        provider,
+        auth,
+        session_id,
+        resumed,
+        workspace,
+        db_path,
+        base_url: cli.base_url.clone(),
+        pinned_dialect: cli.dialect.map(Into::into),
+        auto_approve: cli.yes,
+    })
+    .await
 }
 
 async fn execute_interactive_turn(

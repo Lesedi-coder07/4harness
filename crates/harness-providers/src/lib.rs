@@ -169,6 +169,104 @@ impl BearerTokenAuth {
     }
 }
 
+/// Interactive/deferred bearer token strategy that allows the TUI to launch before
+/// an API key is configured and lets operators set or rotate the key at runtime (`/key`).
+pub struct DynamicBearerAuth {
+    token: std::sync::RwLock<Option<String>>,
+    env_var: String,
+}
+
+impl DynamicBearerAuth {
+    pub fn new(initial_token: Option<String>, env_var: impl Into<String>) -> Self {
+        let env_var = env_var.into();
+        let resolved = initial_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var(&env_var)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        Self {
+            token: std::sync::RwLock::new(resolved),
+            env_var,
+        }
+    }
+
+    pub fn set_token(&self, token: impl Into<String>) -> Result<(), ProviderError> {
+        let clean = token.into().trim().to_string();
+        if clean.is_empty() {
+            return Err(ProviderError::MissingCredentials(
+                "API key must not be empty".into(),
+            ));
+        }
+        HeaderValue::from_str(&format!("Bearer {clean}")).map_err(|_| {
+            ProviderError::MissingCredentials("invalid characters in API key".into())
+        })?;
+        *self.token.write().expect("auth lock poisoned") = Some(clean);
+        Ok(())
+    }
+
+    pub fn has_token(&self) -> bool {
+        if self
+            .token
+            .read()
+            .expect("auth lock poisoned")
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+        {
+            return true;
+        }
+        std::env::var(&self.env_var)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    }
+
+    pub fn masked_token(&self) -> Option<String> {
+        let guard = self.token.read().expect("auth lock poisoned");
+        let val = guard
+            .clone()
+            .or_else(|| std::env::var(&self.env_var).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        if val.len() > 10 {
+            Some(format!("{}...{}", &val[..6], &val[val.len() - 4..]))
+        } else {
+            Some("[configured]".into())
+        }
+    }
+}
+
+#[async_trait]
+impl AuthStrategy for DynamicBearerAuth {
+    async fn apply_headers(&self, headers: &mut HeaderMap) -> Result<(), ProviderError> {
+        let token_opt = {
+            let guard = self.token.read().expect("auth lock poisoned");
+            guard.clone()
+        }
+        .or_else(|| {
+            std::env::var(&self.env_var)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+        let token = token_opt.ok_or_else(|| {
+            ProviderError::MissingCredentials(format!(
+                "`{}` is not configured. Run `/key sk-...` in the TUI, export {}=sk-..., or add it to ~/.config/harness/.env",
+                self.env_var, self.env_var
+            ))
+        })?;
+
+        let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+            ProviderError::MissingCredentials("invalid characters in API key".into())
+        })?;
+        headers.insert(AUTHORIZATION, value);
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl AuthStrategy for BearerTokenAuth {
     async fn apply_headers(&self, headers: &mut HeaderMap) -> Result<(), ProviderError> {
@@ -1292,6 +1390,32 @@ impl ComposedHttpProvider {
             .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
             .unwrap_or_else(|| "https://api.openai.com/v1".into());
         Self::new("openai", base_url, None, model, auth, dialect)
+    }
+
+    /// Interactive constructor using `DynamicBearerAuth` so TUI sessions can start
+    /// before `OPENAI_API_KEY` is exported and update credentials or dialect live.
+    pub fn openai_dynamic(
+        auth: Arc<DynamicBearerAuth>,
+        model: impl Into<String>,
+        dialect_kind: OpenAiDialectKind,
+        base_url_override: Option<String>,
+    ) -> Result<Self, ProviderError> {
+        let dialect: Arc<dyn WireDialect> = match dialect_kind {
+            OpenAiDialectKind::OpenaiChat => Arc::new(OpenAiChatDialect),
+            OpenAiDialectKind::OpenaiResponses => Arc::new(OpenAiResponsesDialect),
+        };
+        let base_url = base_url_override
+            .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
+            .unwrap_or_else(|| "https://api.openai.com/v1".into());
+        Self::new("openai", base_url, None, model, auth, dialect)
+    }
+
+    pub async fn set_dialect_kind(&self, dialect_kind: OpenAiDialectKind) {
+        let next: Arc<dyn WireDialect> = match dialect_kind {
+            OpenAiDialectKind::OpenaiChat => Arc::new(OpenAiChatDialect),
+            OpenAiDialectKind::OpenaiResponses => Arc::new(OpenAiResponsesDialect),
+        };
+        *self.dialect.write().await = next;
     }
 
     /// Constructor for Azure OpenAI deployments using either `api-key` or Entra ID `AuthStrategy`.

@@ -95,6 +95,7 @@ pub struct HarnessEngine {
     tools: Arc<RwLock<ToolRegistry>>,
     sandbox: Arc<dyn SandboxDriver>,
     config: EngineConfig,
+    reasoning_effort: std::sync::RwLock<Option<ReasoningEffort>>,
 }
 
 impl HarnessEngine {
@@ -107,6 +108,7 @@ impl HarnessEngine {
         sandbox: Arc<dyn SandboxDriver>,
         config: EngineConfig,
     ) -> Self {
+        let initial_effort = config.reasoning_effort;
         Self {
             store,
             provider,
@@ -115,7 +117,22 @@ impl HarnessEngine {
             tools: Arc::new(RwLock::new(tools)),
             sandbox,
             config,
+            reasoning_effort: std::sync::RwLock::new(initial_effort),
         }
+    }
+
+    pub fn reasoning_effort(&self) -> Option<ReasoningEffort> {
+        *self
+            .reasoning_effort
+            .read()
+            .expect("reasoning_effort lock poisoned")
+    }
+
+    pub fn set_reasoning_effort(&self, effort: Option<ReasoningEffort>) {
+        *self
+            .reasoning_effort
+            .write()
+            .expect("reasoning_effort lock poisoned") = effort;
     }
 
     pub fn store(&self) -> &Arc<dyn EventStore> {
@@ -386,7 +403,7 @@ impl HarnessEngine {
                         tools: tool_defs,
                         temperature: None,
                         max_output_tokens: None,
-                        reasoning_effort: self.config.reasoning_effort,
+                        reasoning_effort: self.reasoning_effort(),
                     },
                     prov_tx,
                 )

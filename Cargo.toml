@@ -51,7 +51,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 axum = "0.7"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
 dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+unicode-width = "0.2"
 tempfile = "3.15"

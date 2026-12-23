@@ -57,20 +57,20 @@ Verify your environment, OS sandbox driver, and SQLite WAL store:
 harness doctor
 ```
 
-### 3. Run One-Shot or Interactive REPL
+### 3. Run One-Shot or the Terminal UI
 
 ```bash
 # One-shot streaming agent run against the current repository
 harness "Inspect the Rust workspace crates and summarize how policy redaction works"
 
-# Or launch the interactive multi-turn REPL
+# Or launch the interactive terminal UI (plain `harness` does the same)
 harness chat
 
 # Choose a specific model or reasoning effort tier (/v1/responses is selected automatically on OpenAI)
 harness --model gpt-6.2-sol --reasoning-effort high "Find all trait definitions using grep_search"
 ```
 
-Inside `harness chat`, use `/tools`, `/events`, `/verify` (live SHA-256 audit chain check), `/session`, or `/quit`.
+The terminal UI streams formatted replies, shows each tool call with its output or diff, asks before gated actions, and keeps your normal terminal scrollback. Type `/` for the command menu (`/model`, `/effort`, `/key`, `/tools`, `/verify`, `/events`, `/session`, `/clear`, `/quit`). `esc` interrupts a turn, and `alt+enter` inserts a newline. Use `--plain` for the line-based REPL, which is also used when input or output is not a terminal.
 
 ---
 
@@ -112,7 +112,7 @@ harness/
 │   ├── harness-storage/    # SQLite WAL append-only event store & history projector
 │   ├── harness-core/       # Parallel async turn engine & stateless HITL pause/resume
 │   ├── harness-server/     # Axum HTTP/SSE control plane & outbound remote worker queue
-│   └── harness-cli/        # Single-binary CLI, interactive REPL, and `harness serve`
+│   └── harness-cli/        # Single-binary CLI, terminal UI, and `harness serve`
 └── docs/
     ├── ARCHITECTURE.md     # Full Laptop + Customer VPC system design
     └── ROADMAP.md          # Phased roadmap (MCP host, Postgres/NATS, Cedar, K8s gVisor)

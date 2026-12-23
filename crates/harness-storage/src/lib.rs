@@ -45,6 +45,9 @@ pub trait EventStore: Send + Sync {
 
     async fn get_session_summary(&self, session_id: &str) -> Result<SessionSummary, StorageError>;
 
+    async fn update_session_model(&self, session_id: &str, model: &str)
+        -> Result<(), StorageError>;
+
     async fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>, StorageError>;
 
     async fn append_event(
@@ -264,6 +267,23 @@ impl EventStore for SqliteEventStore {
                 SessionStatus::Active
             },
         })
+    }
+
+    async fn update_session_model(
+        &self,
+        session_id: &str,
+        model: &str,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let now = Utc::now().to_rfc3339();
+        let changed = conn.execute(
+            "UPDATE sessions SET model = ?1, updated_at = ?2 WHERE session_id = ?3",
+            params![model, now, session_id],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::SessionNotFound(session_id.to_string()));
+        }
+        Ok(())
     }
 
     async fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>, StorageError> {
