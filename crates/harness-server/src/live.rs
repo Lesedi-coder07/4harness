@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::{stream, Stream, StreamExt};
-use harness_core::{EngineError, TurnOutcome};
+use harness_core::{EngineError, HarnessEngine, SessionGuard, TurnOutcome};
 use harness_proto::TurnStreamEvent;
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 /// How long a finished turn can still be replayed to a client that lost its connection.
@@ -33,43 +33,45 @@ pub struct LiveTurn {
     /// Everything emitted so far. The sender belongs to the turn's task, so a closed channel
     /// means the turn is over, even if it panicked.
     events: watch::Receiver<Vec<TurnStreamEvent>>,
-    stop: Arc<Notify>,
+    /// Takes the name of whoever stops the turn.
+    stop: mpsc::UnboundedSender<&'static str>,
 }
 
 impl LiveTurns {
-    /// Runs a turn in the background. The caller must have claimed the session, and `run` must
-    /// hold that claim.
+    /// Runs a turn of the session that `claim` holds, in the background.
     pub fn start<F, Fut>(
         self: &Arc<Self>,
-        session_id: &str,
+        engine: Arc<HarnessEngine>,
+        claim: SessionGuard,
         events_before: u64,
         run: F,
     ) -> (LiveTurn, oneshot::Receiver<TurnEnd>)
     where
-        F: FnOnce(mpsc::UnboundedSender<TurnStreamEvent>) -> Fut,
+        F: FnOnce(SessionGuard, mpsc::UnboundedSender<TurnStreamEvent>) -> Fut,
         Fut: Future<Output = Result<TurnOutcome, EngineError>> + Send + 'static,
     {
         let (log, events) = watch::channel(Vec::new());
         let (end_tx, end_rx) = oneshot::channel();
+        let (stop, mut stopped) = mpsc::unbounded_channel();
         let turn = LiveTurn {
             id: Uuid::new_v4().simple().to_string(),
             events_before,
             events,
-            stop: Arc::default(),
+            stop,
         };
-        let session_id = session_id.to_string();
+        let session_id = claim.session_id().to_string();
         self.lock().insert(session_id.clone(), turn.clone());
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let run = run(tx);
-        let (turns, id, stop) = (self.clone(), turn.id.clone(), turn.stop.clone());
+        let run = run(claim.clone(), tx);
+        let (turns, id) = (self.clone(), turn.id.clone());
         tokio::spawn(async move {
-            // Dropping the turn kills the command it is running and releases the session.
+            // Dropping the turn kills the command it is running.
             let run = async move {
                 tokio::select! {
                     biased;
-                    () = stop.notified() => None,
-                    end = run => Some(end),
+                    Some(by) = stopped.recv() => Err(by),
+                    end = run => Ok(end),
                 }
             };
             let record = async {
@@ -79,19 +81,25 @@ impl LiveTurns {
             };
             let (end, ()) = tokio::join!(run, record);
             let last = match &end {
-                None => Some(TurnStreamEvent::TurnCancelled {
-                    session_id: session_id.clone(),
-                }),
-                Some(Err(err)) => Some(TurnStreamEvent::Error {
+                Err(by) => {
+                    if let Err(err) = engine.record_stop(&claim, by).await {
+                        tracing::error!(%session_id, %err, "failed to log a stopped turn");
+                    }
+                    Some(TurnStreamEvent::TurnCancelled {
+                        session_id: session_id.clone(),
+                    })
+                }
+                Ok(Err(err)) => Some(TurnStreamEvent::Error {
                     message: err.to_string(),
                 }),
-                Some(Ok(_)) => None,
+                Ok(Ok(_)) => None,
             };
+            drop(claim);
             if let Some(event) = last {
                 log.send_modify(|events| events.push(event));
             }
             drop(log);
-            let _ = end_tx.send(end);
+            let _ = end_tx.send(end.ok());
 
             tokio::time::sleep(REPLAY_WINDOW).await;
             let mut turns = turns.lock();
@@ -116,13 +124,13 @@ impl LiveTurn {
         self.events.has_changed().is_err()
     }
 
-    pub fn stop(&self) {
-        self.stop.notify_one();
+    pub fn stop(&self, by: &'static str) {
+        let _ = self.stop.send(by);
     }
 
     /// Stops the turn and waits for it to end. False if it ended by itself first.
-    pub async fn stop_and_wait(mut self) -> bool {
-        self.stop();
+    pub async fn stop_and_wait(mut self, by: &'static str) -> bool {
+        self.stop(by);
         while self.events.changed().await.is_ok() {}
         let events = self.events.borrow();
         matches!(events.last(), Some(TurnStreamEvent::TurnCancelled { .. }))
@@ -186,6 +194,6 @@ pub struct StopOnDrop(pub LiveTurn);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.stop();
+        self.0.stop("client disconnected");
     }
 }

@@ -2,6 +2,7 @@
 
 mod acp;
 mod endpoint;
+mod gui;
 mod mcp;
 mod state;
 mod tui;
@@ -141,6 +142,16 @@ enum Commands {
         /// Resume an existing session ID.
         #[arg(short, long)]
         session: Option<String>,
+    },
+
+    /// Open the graphical interface in your browser. It is served on this machine only.
+    Gui {
+        /// Port to use (defaults to 4801, or any free one if that is taken).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Print the sign-in link without opening a browser.
+        #[arg(long)]
+        no_open: bool,
     },
 
     /// Start the headless HTTP + SSE daemon and remote worker coordinator.
@@ -286,8 +297,9 @@ async fn run() -> Result<()> {
                 global_config_dir().as_deref(),
                 std::env::var(state::TOKEN_ENV).ok(),
             )?;
-            let (engine, _) =
-                build_live_engine(&cli, &endpoint, &mcp()?, &workspace, &db_path).await?;
+            endpoint.require_key()?;
+            let (engine, setup) =
+                build_daemon_engine(&cli, &endpoint, &mcp()?, &workspace, &db_path).await?;
             let listener = tokio::net::TcpListener::bind(bind).await?;
             println!(
                 "{BOLD}{GREEN}⚡ 4Harness daemon listening on http://{bind}{RESET}\n  \
@@ -302,8 +314,21 @@ async fn run() -> Result<()> {
                 workspace.display(),
                 db_path.display()
             );
-            harness_server::serve(listener, engine, workspace, &token).await?;
+            let daemon = harness_server::Daemon {
+                engine,
+                workspace,
+                token,
+                logins: Arc::default(),
+                controls: Some(setup),
+            };
+            harness_server::serve(listener, daemon).await?;
             Ok(())
+        }
+        (Some(Commands::Gui { port, no_open }), _) => {
+            // Starts without an API key; the page can supply one.
+            let (engine, setup) =
+                build_daemon_engine(&cli, &endpoint()?, &mcp()?, &workspace, &db_path).await?;
+            gui::run(engine, setup, workspace, *port, !no_open).await
         }
         (Some(Commands::Run { prompt, session }), _) => {
             let endpoint = endpoint()?;
@@ -483,6 +508,36 @@ async fn build_live_engine(
     let engine = assemble_engine(cli, endpoint, mcp, db_path, provider.clone())?;
     attach_mcp(&engine, mcp, workspace).await;
     Ok((engine, provider))
+}
+
+/// An engine for the daemon and the GUI, whose sessions can run at once on different models.
+async fn build_daemon_engine(
+    cli: &Cli,
+    endpoint: &Endpoint,
+    mcp: &McpSettings,
+    workspace: &Path,
+    db_path: &Path,
+) -> Result<(Arc<HarnessEngine>, Arc<gui::Setup>)> {
+    let router = Arc::new(gui::ModelRouter::new(endpoint.clone())?);
+    let engine = assemble_engine(cli, endpoint, mcp, db_path, router.clone())?;
+    let servers = mcp.plan(workspace);
+    let setup = Arc::new(gui::Setup {
+        router,
+        db_path: db_path.to_path_buf(),
+        auto_approve: cli.yes,
+        mcp_servers: servers.iter().map(|(name, _)| name.clone()).collect(),
+        mcp_problems: Default::default(),
+    });
+    let mut problems = mcp::attach(&engine, servers).await;
+    let seen = setup.clone();
+    tokio::spawn(async move {
+        while let Some(problem) = problems.recv().await {
+            eprintln!("{YELLOW}! {problem}{RESET}");
+            let mut all = seen.mcp_problems.lock().expect("mcp lock poisoned");
+            all.push(problem);
+        }
+    });
+    Ok((engine, setup))
 }
 
 /// A daemon has nobody watching by default, so its commands stay offline unless configured.

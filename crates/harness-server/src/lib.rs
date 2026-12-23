@@ -7,6 +7,7 @@
 
 mod live;
 mod login;
+mod ui;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -20,13 +21,13 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use harness_core::{EngineError, HarnessEngine, SessionGuard, TurnOutcome};
 use harness_proto::{
-    ToolCall, ToolDefinition, ToolSource, WorkerRegistrationRequest, WorkerRegistrationResponse,
-    WorkerTaskAssignment, WorkerTaskCompletion, PROTOCOL_VERSION,
+    ReasoningEffort, ToolCall, ToolDefinition, ToolSource, WorkerRegistrationRequest,
+    WorkerRegistrationResponse, WorkerTaskAssignment, WorkerTaskCompletion, PROTOCOL_VERSION,
 };
 use harness_tools::{RawToolOutput, ToolExecutionContext, ToolHandler};
 use serde::{Deserialize, Serialize};
@@ -37,7 +38,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use uuid::Uuid;
 
 use live::{LiveTurn, LiveTurns, StopOnDrop, TurnEnd};
-use login::Logins;
+pub use login::Logins;
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -47,6 +48,28 @@ pub struct ServerState {
     pub default_workspace: PathBuf,
     turns: Arc<LiveTurns>,
     logins: Arc<Logins>,
+    controls: Option<Arc<dyn Controls>>,
+}
+
+/// What the program that runs the daemon knows about its model endpoint and setup.
+#[async_trait]
+pub trait Controls: Send + Sync {
+    /// Fields to add to `/v1/info`.
+    fn info(&self) -> serde_json::Map<String, serde_json::Value>;
+    async fn list_models(&self) -> Result<Vec<String>, String>;
+    /// Replaces the endpoint's API key until the program ends.
+    fn set_key(&self, key: &str) -> Result<(), String>;
+}
+
+/// Everything a daemon is made of.
+pub struct Daemon {
+    pub engine: Arc<HarnessEngine>,
+    /// Sessions work here or in a directory below it.
+    pub workspace: PathBuf,
+    pub token: String,
+    /// Keep a clone to make sign-in links without calling the API.
+    pub logins: Arc<Logins>,
+    pub controls: Option<Arc<dyn Controls>>,
 }
 
 #[derive(Default)]
@@ -181,29 +204,23 @@ impl ToolHandler for RemoteWorkerToolHandler {
     }
 }
 
-pub async fn serve(
-    listener: tokio::net::TcpListener,
-    engine: Arc<HarnessEngine>,
-    default_workspace: PathBuf,
-    token: &str,
-) -> std::io::Result<()> {
-    let router = build_router(engine, default_workspace, token);
-    axum::serve(listener, router).await
+pub async fn serve(listener: tokio::net::TcpListener, daemon: Daemon) -> std::io::Result<()> {
+    axum::serve(listener, build_router(daemon)).await
 }
 
-pub fn build_router(engine: Arc<HarnessEngine>, default_workspace: PathBuf, token: &str) -> Router {
-    let default_workspace = std::fs::canonicalize(&default_workspace).unwrap_or(default_workspace);
-    let logins = Arc::new(Logins::default());
+pub fn build_router(daemon: Daemon) -> Router {
+    let default_workspace = std::fs::canonicalize(&daemon.workspace).unwrap_or(daemon.workspace);
     let access = Access {
-        token: token.into(),
-        logins: logins.clone(),
+        token: daemon.token.into(),
+        logins: daemon.logins.clone(),
     };
     let state = ServerState {
-        engine,
+        engine: daemon.engine,
         workers: Arc::new(WorkerCoordinator::new()),
         default_workspace,
         turns: Arc::default(),
-        logins,
+        logins: daemon.logins,
+        controls: daemon.controls,
     };
 
     let token_only = Router::new()
@@ -222,6 +239,14 @@ pub fn build_router(engine: Arc<HarnessEngine>, default_workspace: PathBuf, toke
     let token_or_browser = Router::new()
         .route("/v1/info", get(info_handler))
         .route("/v1/tools", get(list_tools_handler))
+        .route("/v1/models", get(list_models_handler))
+        .route("/v1/reasoning-effort", put(set_effort_handler))
+        .route("/v1/key", put(set_key_handler))
+        .route("/v1/sessions/:session_id/model", put(set_model_handler))
+        .route(
+            "/v1/sessions/:session_id/approvals",
+            get(list_approvals_handler),
+        )
         .route(
             "/v1/sessions",
             post(create_session_handler).get(list_sessions_handler),
@@ -256,6 +281,7 @@ pub fn build_router(engine: Arc<HarnessEngine>, default_workspace: PathBuf, toke
     Router::new()
         .merge(token_only)
         .merge(token_or_browser)
+        .merge(ui::routes())
         .route("/login", get(login_handler))
         .route("/health", get(health_handler))
         .with_state(state)
@@ -322,12 +348,8 @@ async fn login_handler(
     Query(query): Query<LoginQuery>,
     headers: HeaderMap,
 ) -> Response {
-    // Set by a TLS proxy. Lying about it can only make the cookie stricter.
-    let https = headers
-        .get("x-forwarded-proto")
-        .is_some_and(|proto| proto == "https");
     let no_store = (header::CACHE_CONTROL, "no-store".to_string());
-    match state.logins.redeem(&query.code, https) {
+    match state.logins.redeem(&query.code, &headers) {
         Some(cookie) => {
             ([no_store, (header::SET_COOKIE, cookie)], Redirect::to("/")).into_response()
         }
@@ -356,14 +378,100 @@ async fn health_handler() -> impl IntoResponse {
 
 async fn info_handler(State(state): State<ServerState>) -> impl IntoResponse {
     let tools = state.engine.tool_definitions().await;
-    Json(json!({
+    let mut info = json!({
         "protocol": PROTOCOL_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
         "provider": state.engine.provider().provider_name(),
         "default_model": state.engine.provider().default_model(),
+        "reasoning_effort": state.engine.reasoning_effort(),
         "sandbox_driver": state.engine.sandbox_driver_name(),
+        "workspace": state.default_workspace,
         "registered_tools": tools.len(),
-    }))
+    });
+    if let (Some(controls), Some(info)) = (&state.controls, info.as_object_mut()) {
+        info.extend(controls.info());
+    }
+    Json(info)
+}
+
+impl ServerState {
+    fn controls(&self) -> Result<&Arc<dyn Controls>, ApiError> {
+        self.controls
+            .as_ref()
+            .ok_or_else(|| ApiError::NotFound("this daemon does not offer that setting".into()))
+    }
+}
+
+async fn list_models_handler(
+    State(state): State<ServerState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let models = state.controls()?.list_models().await;
+    Ok(Json(
+        json!({ "models": models.map_err(ApiError::Upstream)? }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SetKeyRequest {
+    key: String,
+}
+
+async fn set_key_handler(
+    State(state): State<ServerState>,
+    Json(req): Json<SetKeyRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let set = state.controls()?.set_key(&req.key);
+    set.map_err(ApiError::BadRequest)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct SetEffortRequest {
+    /// `null` for the model's default.
+    effort: Option<ReasoningEffort>,
+}
+
+/// Applies to every session of this daemon.
+async fn set_effort_handler(
+    State(state): State<ServerState>,
+    Json(req): Json<SetEffortRequest>,
+) -> impl IntoResponse {
+    state.engine.set_reasoning_effort(req.effort);
+    StatusCode::NO_CONTENT
+}
+
+#[derive(Debug, Deserialize)]
+struct SetModelRequest {
+    model: String,
+}
+
+async fn set_model_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(req): Json<SetModelRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let model = req.model.trim();
+    if model.is_empty() {
+        return Err(ApiError::BadRequest("`model` must not be empty".into()));
+    }
+    let _claim = state.engine.claim_session(&session_id).await?;
+    let store = state.engine.store();
+    store
+        .update_session_model(&session_id, model)
+        .await
+        .map_err(EngineError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What is waiting for a decision, with the arguments exactly as they would run.
+async fn list_approvals_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    state.engine.get_session(&session_id).await?;
+    let pending = state.engine.store().list_pending_approvals(&session_id);
+    let approvals = pending.await.map_err(EngineError::from)?;
+    Ok(Json(json!({ "approvals": approvals })))
 }
 
 async fn list_tools_handler(State(state): State<ServerState>) -> impl IntoResponse {
@@ -418,7 +526,12 @@ async fn list_sessions_handler(
         .list_sessions(50)
         .await
         .map_err(EngineError::from)?;
-    Ok(Json(json!({ "sessions": sessions })))
+    let running: Vec<&str> = sessions
+        .iter()
+        .map(|session| session.session_id.as_str())
+        .filter(|id| state.turns.get(id).is_some_and(|turn| !turn.is_over()))
+        .collect();
+    Ok(Json(json!({ "sessions": sessions, "running": running })))
 }
 
 async fn get_session_handler(
@@ -531,11 +644,11 @@ impl ServerState {
     async fn start_turn(&self, session_id: &str, prompt: String) -> Result<Started, ApiError> {
         let (guard, events_before) = self.claim(session_id).await?;
         let engine = self.engine.clone();
+        let run =
+            |guard, tx| async move { engine.run_claimed_turn(guard, &prompt, Some(tx)).await };
         Ok(self
             .turns
-            .start(session_id, events_before, |tx| async move {
-                engine.run_claimed_turn(guard, &prompt, Some(tx)).await
-            }))
+            .start(self.engine.clone(), guard, events_before, run))
     }
 
     async fn start_approval(
@@ -558,20 +671,21 @@ impl ServerState {
             }));
         }
         let engine = self.engine.clone();
+        let run = |guard, tx| async move {
+            engine
+                .resolve_claimed_approval(
+                    guard,
+                    &approval_id,
+                    req.approved,
+                    &req.approver,
+                    req.note,
+                    Some(tx),
+                )
+                .await
+        };
         Ok(self
             .turns
-            .start(&session_id, events_before, |tx| async move {
-                engine
-                    .resolve_claimed_approval(
-                        guard,
-                        &approval_id,
-                        req.approved,
-                        &req.approver,
-                        req.note,
-                        Some(tx),
-                    )
-                    .await
-            }))
+            .start(self.engine.clone(), guard, events_before, run))
     }
 }
 
@@ -657,10 +771,16 @@ async fn attach_handler(
 async fn cancel_handler(
     State(state): State<ServerState>,
     Path(session_id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     state.engine.get_session(&session_id).await?;
+    let by = if headers.contains_key(header::AUTHORIZATION) {
+        "api client"
+    } else {
+        "browser"
+    };
     let cancelled = match state.turns.get(&session_id) {
-        Some(turn) if !turn.is_over() => turn.stop_and_wait().await,
+        Some(turn) if !turn.is_over() => turn.stop_and_wait(by).await,
         _ => false,
     };
     Ok(Json(
@@ -773,6 +893,8 @@ enum ApiError {
     NotFound(String),
     BadRequest(String),
     Internal(String),
+    /// The model server refused or could not be reached.
+    Upstream(String),
 }
 
 impl From<EngineError> for ApiError {
@@ -806,6 +928,7 @@ impl IntoResponse for ApiError {
             ApiError::Engine(other) => (StatusCode::BAD_GATEWAY, other.to_string()),
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            ApiError::Upstream(m) => (StatusCode::BAD_GATEWAY, m),
             ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
         };
         (status, Json(json!({ "error": msg }))).into_response()
@@ -816,7 +939,7 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::*;
     use harness_policy::{EnterprisePolicyEngine, SecretRedactor};
-    use harness_proto::TokenUsage;
+    use harness_proto::{SessionEvent, TokenUsage};
     use harness_providers::{ProviderResponse, ScriptedMockProvider};
     use harness_sandbox::{select_sandbox, SandboxMode};
     use harness_storage::SqliteEventStore;
@@ -837,6 +960,33 @@ mod tests {
     /// Starts a daemon whose model answers "done" `turns` times.
     async fn start(workspace: &std::path::Path, turns: usize) -> (String, Arc<HarnessEngine>) {
         start_scripted(workspace, vec![done(); turns]).await
+    }
+
+    struct TestControls;
+
+    #[async_trait]
+    impl Controls for TestControls {
+        fn info(&self) -> serde_json::Map<String, serde_json::Value> {
+            [("auto_approve".to_string(), json!(false))]
+                .into_iter()
+                .collect()
+        }
+        async fn list_models(&self) -> Result<Vec<String>, String> {
+            Err("model server is down".into())
+        }
+        fn set_key(&self, key: &str) -> Result<(), String> {
+            (key == "good").then_some(()).ok_or("bad key".into())
+        }
+    }
+
+    fn daemon(engine: Arc<HarnessEngine>, workspace: &std::path::Path) -> Daemon {
+        Daemon {
+            engine,
+            workspace: workspace.to_path_buf(),
+            token: TOKEN.into(),
+            logins: Arc::default(),
+            controls: Some(Arc::new(TestControls)),
+        }
     }
 
     fn done() -> ProviderResponse {
@@ -873,7 +1023,7 @@ mod tests {
             select_sandbox(SandboxMode::Scoped),
             harness_core::EngineConfig::default(),
         ));
-        let app = build_router(engine.clone(), workspace.to_path_buf(), TOKEN);
+        let app = build_router(daemon(engine.clone(), workspace));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -896,6 +1046,11 @@ mod tests {
                 (reqwest::Method::POST, "/v1/sessions/s/approvals/a/stream"),
                 (reqwest::Method::GET, "/v1/sessions/s/stream"),
                 (reqwest::Method::POST, "/v1/sessions/s/cancel"),
+                (reqwest::Method::GET, "/v1/models"),
+                (reqwest::Method::PUT, "/v1/key"),
+                (reqwest::Method::PUT, "/v1/reasoning-effort"),
+                (reqwest::Method::PUT, "/v1/sessions/s/model"),
+                (reqwest::Method::GET, "/v1/sessions/s/approvals"),
                 (reqwest::Method::POST, "/v1/login-links"),
                 (reqwest::Method::POST, "/v1/logout"),
                 (reqwest::Method::POST, "/v1/workers/register"),
@@ -1009,6 +1164,9 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         let (base, _) = start_scripted(ws.path(), vec![bash("touch made"), done()]).await;
         let (session, approval) = paused(&base).await;
+        let waiting = client().get(format!("{session}/approvals"));
+        let waiting: serde_json::Value = waiting.send().await.unwrap().json().await.unwrap();
+        assert_eq!(waiting["approvals"][0]["approval_id"], approval);
         assert_eq!(
             approve(&session, "nope").send().await.unwrap().status(),
             404
@@ -1088,6 +1246,14 @@ mod tests {
             .await
             .unwrap();
         assert!(!ws.path().join("late").exists());
+        let log = engine.store().load_events(session_id).await.unwrap();
+        let stops = log.iter().filter(|e| {
+            e.event
+                == SessionEvent::TurnStopped {
+                    stopped_by: "api client".into(),
+                }
+        });
+        assert_eq!(stops.count(), 1);
     }
 
     #[tokio::test]
@@ -1132,6 +1298,75 @@ mod tests {
         waiting.abort();
         let rest = read_until(&mut watcher, NEVER).await;
         assert!(rest.contains("turn_cancelled"), "{rest}");
+    }
+
+    #[tokio::test]
+    async fn the_page_is_public_but_locked_down() {
+        let ws = tempfile::tempdir().unwrap();
+        let (base, _) = start(ws.path(), 0).await;
+        for (path, kind) in [
+            ("/", "text/html"),
+            ("/app.js", "text/javascript"),
+            ("/style.css", "text/css"),
+        ] {
+            let page = reqwest::get(format!("{base}{path}")).await.unwrap();
+            assert_eq!(page.status(), 200, "{path}");
+            let header = |name: &str| page.headers()[name].to_str().unwrap().to_string();
+            assert!(header("content-type").starts_with(kind), "{path}");
+            let policy = header("content-security-policy");
+            assert!(policy.contains("default-src 'none'") && !policy.contains("unsafe"));
+            assert!(policy.contains("frame-ancestors 'none'"));
+            assert_eq!(header("x-content-type-options"), "nosniff");
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_can_be_changed_between_turns() {
+        let ws = tempfile::tempdir().unwrap();
+        let (base, engine) = start(ws.path(), 1).await;
+        let id = engine.create_session(ws.path(), None, None).await.unwrap();
+        let put = |path: String, body: serde_json::Value| {
+            let request = client().put(format!("{base}/v1/{path}")).json(&body);
+            async move { request.send().await.unwrap().status().as_u16() }
+        };
+        let get = |path: &str| {
+            let request = client().get(format!("{base}/v1/{path}"));
+            async move {
+                let response = request.send().await.unwrap();
+                (
+                    response.status().as_u16(),
+                    response.json::<serde_json::Value>().await.unwrap(),
+                )
+            }
+        };
+        let model = format!("sessions/{id}/model");
+        assert_eq!(put(model.clone(), json!({ "model": "m2" })).await, 204);
+        assert_eq!(put(model.clone(), json!({ "model": " " })).await, 400);
+        assert_eq!(engine.get_session(&id).await.unwrap().model, "m2");
+        let guard = engine.claim_session(&id).await.unwrap();
+        assert_eq!(put(model, json!({ "model": "m3" })).await, 409);
+        drop(guard);
+
+        let effort = || "reasoning-effort".to_string();
+        assert_eq!(put(effort(), json!({ "effort": "high" })).await, 204);
+        let (_, info) = get("info").await;
+        assert_eq!(info["reasoning_effort"], "high");
+        assert_eq!(info["auto_approve"], false);
+        assert_eq!(put(effort(), json!({ "effort": null })).await, 204);
+        assert_eq!(engine.reasoning_effort(), None);
+
+        assert_eq!(put("key".into(), json!({ "key": "good" })).await, 204);
+        assert_eq!(put("key".into(), json!({ "key": "bad" })).await, 400);
+        let (status, models) = get("models").await;
+        assert_eq!(
+            (status, &models["error"]),
+            (502, &json!("model server is down"))
+        );
+
+        engine.run_turn(&id, "Fix the parser", None).await.unwrap();
+        let (_, list) = get("sessions").await;
+        assert_eq!(list["sessions"][0]["title"], "Fix the parser");
+        assert_eq!(list["running"], json!([]));
     }
 
     #[tokio::test]
@@ -1264,7 +1499,7 @@ mod tests {
             harness_core::EngineConfig::default(),
         ));
 
-        let app = build_router(engine, ws.path().to_path_buf(), TOKEN);
+        let app = build_router(daemon(engine, ws.path()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {

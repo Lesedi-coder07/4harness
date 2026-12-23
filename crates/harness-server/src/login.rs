@@ -10,7 +10,19 @@ use uuid::Uuid;
 
 pub const LINK_TTL: Duration = Duration::from_secs(120);
 const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
-const COOKIE: &str = "harness_session";
+/// Cookies are shared between ports, so each daemon on a machine needs a name of its own.
+fn cookie_name(headers: &HeaderMap) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok());
+    let port = host
+        .and_then(|host| host.rsplit_once(':'))
+        .and_then(|(_, port)| port.parse::<u16>().ok());
+    match port {
+        Some(port) => format!("harness_session_{port}"),
+        None => "harness_session".into(),
+    }
+}
 
 /// Unused links and signed-in browsers. Kept in memory: a restart signs everyone out.
 #[derive(Default)]
@@ -26,12 +38,17 @@ impl Logins {
     }
 
     /// Spends `code` and returns the `Set-Cookie` value for the browser that brought it.
-    pub fn redeem(&self, code: &str, https: bool) -> Option<String> {
+    pub fn redeem(&self, code: &str, headers: &HeaderMap) -> Option<String> {
+        // Set by a TLS proxy. Lying about it can only make the cookie stricter.
+        let https = headers
+            .get("x-forwarded-proto")
+            .is_some_and(|proto| proto == "https");
         self.links.take(code).then(|| {
+            let name = cookie_name(headers);
             let max_age = SESSION_TTL.as_secs();
             let secure = if https { "; Secure" } else { "" };
             format!(
-                "{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}",
+                "{name}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}",
                 self.sessions.issue(SESSION_TTL)
             )
         })
@@ -42,7 +59,8 @@ impl Logins {
         for value in cookies(headers) {
             self.sessions.take(value);
         }
-        format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+        let name = cookie_name(headers);
+        format!("{name}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
     }
 
     /// Whether a signed-in browser sent this from one of the daemon's own pages.
@@ -53,13 +71,14 @@ impl Logins {
 }
 
 fn cookies(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    let wanted = cookie_name(headers);
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .filter(|(name, _)| *name == COOKIE)
+        .filter(move |(name, _)| *name == wanted)
         .map(|(_, value)| value)
 }
 

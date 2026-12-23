@@ -1,16 +1,18 @@
 # 4Harness
 
-**100% Pure-Rust Enterprise AI Agent Runtime — single-binary speed, OS kernel sandboxing, and tamper-evident audit logs.**
+**A local-first coding agent for the terminal, ACP editors, and self-hosted workflows.**
 
-4Harness compiles into **one zero-dependency 13 MB Rust binary (`4harness`)** that runs interactively on developer laptops (`<5ms` startup, SQLite WAL, macOS Seatbelt OS sandboxing) **and** runs headlessly as an HTTP + SSE daemon (`4harness serve`) inside self-hosted enterprise VPCs.
+4Harness packages its Rust runtime into one binary (`4harness`). Run a one-shot task, open the terminal UI, connect T3 Code or Zed over ACP, or run a single-instance HTTP + SSE daemon. Sessions are stored in SQLite and can be replayed and audited.
+
+**Platform and deployment limits:** Shell isolation is OS-enforced on macOS with Seatbelt. Linux does not have a built-in OS sandbox; use an external isolation boundary for untrusted or unattended workloads. The daemon uses a shared token, not per-user or per-tenant authorization. See the [security policy](SECURITY.md) and [roadmap](docs/ROADMAP.md) for what’s supported and what’s next.
 
 ---
 
-## Highlights (v0.1.0)
+## Highlights
 
 - **Zero-Ceremony OpenAI Platform Support:** Export `OPENAI_API_KEY` from [platform.openai.com](https://platform.openai.com/api-keys) and run immediately. Supports both OpenAI **Chat Completions (`/v1/chat/completions`)** and **Responses (`/v1/responses`)** streaming SSE dialects.
 - **Private Cloud and Self-Hosted Models:** Named endpoints for Azure OpenAI, Amazon Bedrock, Google Vertex AI, vLLM, Ollama, and internal gateways, with short-lived tokens, private certificate authorities, and mutual TLS. See [Private Cloud and Self-Hosted Models](#private-cloud-and-self-hosted-models).
-- **6 Native Rust Fast-Path Tools (Zero External Binaries Required):**
+- **Six built-in tools:** File and search tools run in-process; `bash` runs shell commands.
   | Tool | Implementation |
   | :--- | :--- |
   | `grep_search` | Embeds `ripgrep`'s `ignore` + `grep-regex` + `grep-searcher` crates directly in-process |
@@ -18,12 +20,12 @@
   | `read_file` | Line-numbered UTF-8 slice reader (`start_line`..`end_line`) with binary file protection |
   | `write_file` | Workspace-confined atomic writer with unified diff preview |
   | `edit_file` | Exact + whitespace-normalized fuzzy block patcher with colored unified diffs |
-  | `bash` | OS-sandboxed command runner with timeout enforcement and automatic credential env stripping |
+  | `bash` | Shell runner with timeouts, credential env filtering, and Seatbelt isolation on macOS |
 - **Governed Web Access:** `web_fetch` reads one page as Markdown and `web_search` finds pages with citations. See [Web Access](#web-access).
 - **MCP Servers:** Use tools from any stdio or Streamable HTTP server, behind the same approvals and audit log. See [MCP Servers](#mcp-servers).
-- **Defense-in-Depth Enterprise Security:**
-  - **Child Env Secret Stripping:** `OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`, and `*_API_KEY` / `*_SECRET` variables are stripped from every `bash` tool subprocess—prompt injection running `env` cannot exfiltrate host credentials.
-  - **Linear-Time `O(n)` DLP Redaction:** `Aho-Corasick` pre-filtered regex pipeline scrubs leaked API keys, AWS keys, GitHub PATs, Slack tokens, JWTs, and PEM private keys before tool outputs reach external LLMs or persisted logs.
+- **Local security controls:**
+  - **Child Env Secret Stripping:** `OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`, and `*_API_KEY` / `*_SECRET` variables are filtered from `bash` subprocess environments. This does not cover arbitrary secrets or credentials stored in files.
+  - **Credential redaction:** Filters recognizable credential formats in tool output and persisted events; it does not detect arbitrary private text.
   - **OS Kernel Sandboxing:** Dynamic macOS Seatbelt (`sandbox-exec`) profile restricts filesystem writes strictly to the workspace + temp directories and denies reads to `~/.ssh`, `~/.gnupg`, `~/.config/harness`, and the AWS, Azure, and Google Cloud credential directories.
   - **Stateless Human-in-the-Loop (HITL) Gates:** Shell commands ask unless they are known to be read-only, and turns pause cleanly without holding open sockets until approved. See [Approvals](#approvals).
   - **SHA-256 Hash-Chained Audit Trail:** Every session event in SQLite WAL is cryptographically linked (`prev_hash` → `event_hash`) and verifiable via `4harness sessions verify <id>`.
@@ -31,7 +33,7 @@
 
 ---
 
-## 60-Second Quickstart
+## Quickstart
 
 ### 1. Install the `4harness` Command
 
@@ -39,7 +41,7 @@
 curl -fsSL https://github.com/Lesedi-coder07/4harness/releases/latest/download/install.sh | sh
 ```
 
-You do not need Rust. This downloads the release binary for macOS (Apple Silicon or Intel) or Linux (x86_64 or arm64), checks its SHA-256 checksum, and installs it to `~/.local/bin`. It also creates a global config file at `~/.config/harness/.env` (override with `$HARNESS_HOME`). Run it again to update.
+You do not need Rust. This downloads the release binary for macOS (Apple Silicon or Intel) or Linux (x86_64 or arm64), checks its SHA-256 checksum, and installs it to `~/.local/bin`. It also creates a global config file at `~/.config/harness/.env` (override with `$HARNESS_HOME`). Run it again to update. If no release is available for your platform, install from source as shown below.
 
 | Setting | Effect |
 | :--- | :--- |
@@ -87,6 +89,21 @@ The terminal UI draws each turn along one vertical line: the gutter names who ac
 
 ---
 
+### Prefer a Window to a Terminal?
+
+The current source tree includes a browser UI. If your installed binary does not have `gui`, build from source.
+
+```bash
+cd your-project
+4harness gui
+```
+
+This opens the same agent in your browser: live replies and tool calls, approvals, diffs, a list of past sessions, and the audit log with one-click verification. Type `/` to see the available commands. Several sessions can run at once, and a turn keeps going if you reload or close the page. Stop the program with ctrl+c.
+
+The page is built into the binary, loads nothing from the internet, and is served on `127.0.0.1` only (port 4801, or `--port`). You sign in with a one-time link; press enter in the terminal for another. With `--no-open`, the link is only printed.
+
+---
+
 ## Private Cloud and Self-Hosted Models
 
 Any server with an OpenAI-compatible API (`/chat/completions` or `/responses`) can run the agent. Name your servers in `~/.config/harness/config.toml`:
@@ -106,7 +123,7 @@ auth = { type = "header_env", header = "api-key", env = "AZURE_OPENAI_API_KEY" }
 ```
 
 ```bash
-4harness --endpoint azure doctor   # checks the network path, certificates, credentials, and model
+4harness --endpoint azure doctor   # checks connectivity and model discovery for this endpoint
 4harness --endpoint azure          # or set HARNESS_ENDPOINT
 4harness --endpoint openai         # OpenAI is always available
 ```
@@ -146,7 +163,7 @@ The agent can read current documentation with two tools:
 
 Common documentation sites (docs.rs, MDN, GitHub, docs.python.org, and others) need no approval. Other domains ask first.
 
-`bash` commands run without network access. The agent has to request it for a command such as `cargo add`, and you approve the request. In `serve`, those requests are refused unless you pass `--bash-network ask` or `allow`. macOS Seatbelt enforces this. On other systems only recognizable network commands are gated, so use container or firewall rules there.
+With macOS Seatbelt, `bash` runs without network access unless it is requested and permitted by policy. In `serve`, network requests are denied by default; use `--bash-network ask` to require approval or `--bash-network allow` to permit them. Without Seatbelt, only recognizable network commands are gated. Use an external sandbox or firewall for enforced restrictions.
 
 | Flag | Environment variable | Effect |
 | :--- | :--- | :--- |
@@ -247,6 +264,7 @@ Put your API key in `~/.config/harness/.env`, because apps often start without y
 - **Works:** streamed replies and reasoning, tool calls with diffs, approvals, stopping a turn, resuming threads, MCP servers from the client, and choosing the model and reasoning effort.
 - **Approvals** follow [the same rules](#approvals) as the terminal. Edits inside the workspace do not ask, even if the client has a stricter mode. A client's full-access mode may approve requests for you.
 - **MCP servers** from the client are added to [your own](#mcp-servers). If both have the same name, yours is used.
+- **If a model is rejected or the picker is missing choices:** confirm the selected endpoint and model ID. Set `--model` to a model the endpoint serves (for example, ACP command arguments `acp`, `--model`, `your-model-id`) and start a new session. When discovery fails, ACP offers only the current model. For named endpoints, `4harness --endpoint NAME doctor` can help diagnose discovery.
 - **Not supported yet:** image or audio prompts.
 - Sessions are stored with the project's others, so `4harness sessions verify <id>` covers them. The client chooses the workspace, so `--workspace` has no effect.
 
@@ -260,7 +278,7 @@ Start the daemon:
 4harness serve --bind 127.0.0.1:4800
 ```
 
-Every `/v1` request needs the daemon's token. It is generated on first start in `~/.config/harness/serve-token`; set `HARNESS_SERVER_TOKEN` to choose your own. Anyone with the token can run the agent and approve its actions, so treat it like a password. The daemon speaks plain HTTP: put TLS in front of it before you use it across a network.
+Every `/v1` request needs the daemon's token. It is generated on first start in `~/.config/harness/serve-token`; set `HARNESS_SERVER_TOKEN` to choose your own. Anyone with the token can run the agent and approve its actions, so treat it like a password. Keep it within a single trust boundary. The daemon speaks plain HTTP: put TLS in front of it before you use it across a network.
 
 Create a session and stream live SSE events from any client or `curl`:
 
@@ -286,11 +304,14 @@ Turns run in the daemon, not in the request that started them, so a client can l
 | `POST /v1/sessions/:id/turns/stream` | Starts a turn and streams its events |
 | `POST /v1/sessions/:id/approvals/:approval_id/stream` | Approves or rejects a gated action (`{"approved": true, "approver": "you"}`) and streams the rest of the turn |
 | `GET /v1/sessions/:id/stream` | Follows the running turn, whoever started it. Works with a browser's `EventSource` |
-| `POST /v1/sessions/:id/cancel` | Stops the running turn and its command. The session is free when it answers |
+| `POST /v1/sessions/:id/cancel` | Stops the running turn and its command. The session is free when it answers, and the log records who stopped it |
+| `GET /v1/sessions/:id/approvals` | What is waiting for a decision, with the exact arguments |
+| `PUT /v1/sessions/:id/model` | Changes the session's model (`{"model": "..."}`) between turns |
+| `GET /v1/models`, `PUT /v1/reasoning-effort`, `PUT /v1/key` | List models, and set the effort or API key for the whole daemon until it stops |
 
 - The first event of `GET .../stream` is `attached`. Its `events_before` is how long the session's stored log was when the turn started; the turn is then replayed from its beginning. With a `Last-Event-ID` header, you get only what you missed, up to a minute after the turn ends. `204 No Content` means nothing is running: read `/v1/sessions/:id/events` for the outcome.
 - `POST .../turns` and `POST .../approvals/:approval_id` wait and answer with the outcome instead. Their turn stops if the client disconnects.
-- For a browser, `POST /v1/login-links` returns the path of a sign-in link that works once, within two minutes. Opening it sets a 12-hour cookie for the session routes; `POST /v1/logout` ends it. Restarting the daemon signs everyone out.
+- For a browser, `POST /v1/login-links` returns the path of a sign-in link that works once, within two minutes. Opening it shows the [graphical interface](#prefer-a-window-to-a-terminal) and sets a 12-hour cookie for everything except worker routes and making new links; `POST /v1/logout` ends it. Restarting the daemon signs everyone out.
 - A session's `workspace_root` must be inside the daemon's `--workspace`.
 - A session runs one turn at a time. A second one gets `409 Conflict`.
 - A worker cannot register a tool name that is already taken. A worker that registers again under the same `worker_name` replaces its own tools.
@@ -298,7 +319,7 @@ Turns run in the daemon, not in the request that started them, so a client can l
 
 ---
 
-## Workspace Architecture (100% Rust)
+## Workspace Architecture
 
 ```text
 harness/
@@ -306,7 +327,7 @@ harness/
 │   ├── harness-proto/      # Wire schemas & SHA-256 event hash-chain primitives
 │   ├── harness-providers/  # Compositional Model Gateway (Dialect × Auth × SSE Framer)
 │   ├── harness-policy/     # Aho-Corasick + Regex DLP redactor & governance PolicyEngine
-│   ├── harness-sandbox/    # macOS Seatbelt sandbox & secret-scrubbed process isolation
+│   ├── harness-sandbox/    # macOS Seatbelt and credential-filtered process runner
 │   ├── harness-tools/      # 6 native Rust tools (embedded ripgrep, fuzzy patcher, bash)
 │   ├── harness-web/        # `web_fetch` & `web_search` with SSRF protection
 │   ├── harness-mcp/        # MCP client for stdio & Streamable HTTP servers
@@ -316,7 +337,7 @@ harness/
 │   └── harness-cli/        # Single-binary CLI, terminal UI, `4harness serve`, and `4harness acp`
 └── docs/
     ├── ARCHITECTURE.md     # Full Laptop + Customer VPC system design
-    └── ROADMAP.md          # Phased roadmap (Postgres/NATS, Cedar, K8s gVisor)
+    └── ROADMAP.md          # Current status, next milestones, and longer-term work
 ```
 
 ---
@@ -334,7 +355,7 @@ cargo test --workspace
 ## Documentation & License
 
 - [System Architecture](docs/ARCHITECTURE.md)
-- [Implementation Roadmap](docs/ROADMAP.md)
+- [Roadmap: ACP model recovery, bounded context, and Linux shell isolation](docs/ROADMAP.md#next-reliable-day-to-day-use)
 - [Security Policy](SECURITY.md)
 - [Contributing Guide](CONTRIBUTING.md)
 - Licensed under [Apache-2.0](LICENSE).

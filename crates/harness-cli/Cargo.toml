@@ -21,6 +21,7 @@ harness-storage.workspace = true
 harness-tools.workspace = true
 harness-web.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
 clap.workspace = true
 crossterm.workspace = true

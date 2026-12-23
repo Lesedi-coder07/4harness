@@ -369,7 +369,11 @@ impl EventStore for SqliteEventStore {
             .query_row(
                 "SELECT s.session_id, s.workspace_root, s.model, s.created_at, s.updated_at,
                         (SELECT COUNT(*) FROM session_events e WHERE e.session_id = s.session_id),
-                        (SELECT COUNT(*) FROM pending_approvals p WHERE p.session_id = s.session_id)
+                        (SELECT COUNT(*) FROM pending_approvals p WHERE p.session_id = s.session_id),
+                    (SELECT substr(json_extract(e.payload_json, '$.content'), 1, 200)
+                        FROM session_events e WHERE e.session_id = s.session_id
+                        AND json_extract(e.payload_json, '$.kind') = 'user_message'
+                        ORDER BY e.seq LIMIT 1)
                  FROM sessions s
                  WHERE s.session_id = ?1",
                 params![session_id],
@@ -381,7 +385,10 @@ impl EventStore for SqliteEventStore {
                     let updated_s: String = r.get(4)?;
                     let count: i64 = r.get(5)?;
                     let pending: i64 = r.get(6)?;
-                    Ok((sid, ws, model, created_s, updated_s, count, pending))
+                    let title: Option<String> = r.get(7)?;
+                    Ok((
+                        sid, ws, model, created_s, updated_s, count, pending, title,
+                    ))
                 },
             )
             .optional()?
@@ -399,6 +406,7 @@ impl EventStore for SqliteEventStore {
             } else {
                 SessionStatus::Active
             },
+            title: row.7,
         })
     }
 
@@ -424,7 +432,11 @@ impl EventStore for SqliteEventStore {
         let mut stmt = conn.prepare(
             "SELECT s.session_id, s.workspace_root, s.model, s.created_at, s.updated_at,
                     (SELECT COUNT(*) FROM session_events e WHERE e.session_id = s.session_id),
-                    (SELECT COUNT(*) FROM pending_approvals p WHERE p.session_id = s.session_id)
+                    (SELECT COUNT(*) FROM pending_approvals p WHERE p.session_id = s.session_id),
+                    (SELECT substr(json_extract(e.payload_json, '$.content'), 1, 200)
+                        FROM session_events e WHERE e.session_id = s.session_id
+                        AND json_extract(e.payload_json, '$.kind') = 'user_message'
+                        ORDER BY e.seq LIMIT 1)
              FROM sessions s
              ORDER BY s.updated_at DESC
              LIMIT ?1",
@@ -443,6 +455,7 @@ impl EventStore for SqliteEventStore {
                 } else {
                     SessionStatus::Active
                 },
+                title: r.get(7)?,
             })
         })?;
 
@@ -643,7 +656,8 @@ pub fn reconstruct_messages(
             }
             SessionEvent::PolicyChecked { .. }
             | SessionEvent::ApprovalRequested { .. }
-            | SessionEvent::ApprovalResolved { .. } => {}
+            | SessionEvent::ApprovalResolved { .. }
+            | SessionEvent::TurnStopped { .. } => {}
         }
     }
 

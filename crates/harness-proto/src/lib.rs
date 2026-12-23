@@ -366,6 +366,10 @@ pub enum SessionEvent {
         approver: String,
         note: Option<String>,
     },
+    /// Someone stopped the turn, or the only client waiting for it left.
+    TurnStopped {
+        stopped_by: String,
+    },
 }
 
 /// Tamper-evident hash-chained event envelope persisted to SQLite / PostgreSQL.
@@ -474,6 +478,9 @@ pub struct SessionSummary {
     pub updated_at: DateTime<Utc>,
     pub event_count: u64,
     pub status: SessionStatus,
+    /// The start of the session's first message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>4Harness</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<aside id="side" aria-label="Sessions">
+  <div class="brand"><img src="/icon.svg" alt="" width="28" height="28"><span><strong>4Harness</strong><small id="root"></small></span></div>
+  <button id="new" class="btn wide">New session</button>
+  <input id="find" type="search" placeholder="Search sessions" aria-label="Search sessions" autocomplete="off">
+  <nav id="sessions" aria-label="Recent sessions"></nav>
+</aside>
+
+<main>
+  <header>
+    <button id="menu" class="icon" aria-label="Show sessions" aria-expanded="false">Sessions</button>
+    <h1 id="title">New session</h1>
+    <button id="inspect" class="btn quiet" aria-expanded="false" aria-controls="panel">Details</button>
+  </header>
+  <p id="offline" class="banner" role="alert" hidden>Can’t reach 4Harness. Check that <code>4harness gui</code> is still running in your terminal.</p>
+  <p id="open-gate" class="banner warn" hidden>Approvals are off: <code>--yes</code> approves every action.</p>
+  <div id="scroll" tabindex="-1">
+    <div id="log" role="log" aria-label="Conversation"></div>
+  </div>
+  <footer>
+    <div id="queue" aria-label="Queued messages"></div>
+    <div id="commands" role="listbox" aria-label="Commands" hidden></div>
+    <form id="composer">
+      <div class="strip">
+        <span id="state" class="badge">Ready</span>
+        <span id="doing" aria-live="polite"></span>
+        <span class="settings">
+          <button type="button" id="model" title="Change model"></button>
+          <label><span class="sr">Reasoning effort, for all sessions</span>
+            <select id="effort" title="Reasoning effort, for all sessions">
+              <option value="">default effort</option><option value="none">no reasoning</option>
+              <option value="minimal">minimal effort</option><option value="low">low effort</option>
+              <option value="medium">medium effort</option><option value="high">high effort</option>
+              <option value="xhigh">xhigh effort</option>
+            </select></label>
+          <span id="tokens"></span>
+        </span>
+      </div>
+      <div class="entry">
+        <textarea id="prompt" rows="1" placeholder="Ask for a change, or type / for commands" aria-label="Message" autocomplete="off"></textarea>
+        <button type="button" id="stop" class="btn stop" hidden>Stop</button>
+        <button id="send" class="btn">Send</button>
+      </div>
+    </form>
+  </footer>
+</main>
+
+<section id="panel" aria-label="Session details" hidden>
+  <div class="tabs" role="tablist">
+    <button role="tab" id="tab-changes" data-tab="changes" aria-controls="tab">Changes</button>
+    <button role="tab" id="tab-events" data-tab="events" aria-controls="tab">Audit log</button>
+    <button role="tab" id="tab-tools" data-tab="tools" aria-controls="tab">Tools</button>
+    <button role="tab" id="tab-setup" data-tab="setup" aria-controls="tab">Setup</button>
+    <button id="close-panel" class="icon" aria-label="Close details">Close</button>
+  </div>
+  <div id="tab" role="tabpanel" tabindex="0"></div>
+</section>
+
+<dialog id="models" aria-labelledby="models-title">
+  <form method="dialog" id="models-form">
+    <h2 id="models-title">Choose a model</h2>
+    <input id="model-find" placeholder="Type to narrow, or enter any name" aria-label="Model name" autocomplete="off" spellcheck="false">
+    <div id="model-list" role="listbox" aria-label="Models"></div>
+    <div class="row"><button type="button" class="btn quiet" data-close>Cancel</button><button class="btn">Use model</button></div>
+  </form>
+</dialog>
+
+<dialog id="key" aria-labelledby="key-title">
+  <form method="dialog" id="key-form">
+    <h2 id="key-title">API key</h2>
+    <p id="key-now"></p>
+    <input id="key-value" type="password" placeholder="Paste a key" aria-label="API key" autocomplete="off">
+    <p class="note">Used until 4Harness stops. It is not written to disk.</p>
+    <p id="key-error" class="bad" role="alert"></p>
+    <div class="row"><button type="button" class="btn quiet" data-close>Cancel</button><button class="btn">Set key</button></div>
+  </form>
+</dialog>
+
+<dialog id="help" aria-labelledby="help-title">
+  <form method="dialog">
+    <h2 id="help-title">Commands and keys</h2>
+    <dl id="help-list"></dl>
+    <div class="row"><button class="btn">Close</button></div>
+  </form>
+</dialog>
+
+<div id="signed-out" role="alert" hidden>
+  <img src="/icon.svg" alt="" width="56" height="56">
+  <h2>Sign in from your terminal</h2>
+  <p>Go to the terminal where <code>4harness gui</code> is running and press enter. It opens a new sign-in link.</p>
+  <p>If it isn’t running, start it in your project folder.</p>
+</div>
+<div id="toast" role="status"></div>
+<noscript>4Harness needs JavaScript.</noscript>
+</body>
+</html>

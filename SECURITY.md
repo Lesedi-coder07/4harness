@@ -15,7 +15,8 @@
    - Web requests are GET only, carry no cookies or credentials, and are refused if they contain a recognizable secret.
    - On macOS, `bash` commands have no network access unless an operator approves it.
 8. **Commands Ask by Default:** Only plain read-only shell commands run without approval, plus prefixes the operator allows with `--bash-allow`.
-9. **Authenticated Daemon:** Every `/v1` route of `4harness serve` needs a bearer token, and no cross-origin access is granted to web pages. A browser can sign in with a one-time link instead. It gets an `HttpOnly`, `SameSite=Strict` cookie that works only for session routes and only from the daemon's own pages, not from other servers on localhost.
+9. **Authenticated Daemon:** Every `/v1` route of `4harness serve` needs a bearer token, and no cross-origin access is granted to web pages. A browser can sign in with a one-time link instead. It gets an `HttpOnly`, `SameSite=Strict` cookie that works only from the daemon's own pages, not from other servers on localhost, and not for worker routes or for making more links.
+10. **Inert Browser Interface:** The page inserts model output, file contents, and web text as plain text, never as HTML. Its Content Security Policy blocks inline scripts, other origins, framing, and HTML injection. Invisible and bidirectional characters in commands are shown as codes, so they cannot disguise what you approve.
 
 ### Known Limits
 

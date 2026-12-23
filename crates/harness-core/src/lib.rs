@@ -101,15 +101,24 @@ pub enum TurnOutcome {
 /// last event slightly before the turn has let go of its session.
 const TURN_HANDOVER: Duration = Duration::from_millis(500);
 
-/// Marks a session as running a turn until dropped. Interleaved turns would pair tool results
-/// with the wrong calls.
+/// Marks a session as running a turn until every clone is dropped. Interleaved turns would pair
+/// tool results with the wrong calls.
 #[must_use]
-pub struct SessionGuard {
+#[derive(Clone)]
+pub struct SessionGuard(Arc<Claim>);
+
+struct Claim {
     session_id: String,
     busy: Arc<Mutex<HashSet<String>>>,
 }
 
-impl Drop for SessionGuard {
+impl SessionGuard {
+    pub fn session_id(&self) -> &str {
+        &self.0.session_id
+    }
+}
+
+impl Drop for Claim {
     fn drop(&mut self) {
         if let Ok(mut busy) = self.busy.lock() {
             busy.remove(&self.session_id);
@@ -166,10 +175,10 @@ impl HarnessEngine {
                 .expect("session lock poisoned")
                 .insert(session_id.to_string());
             if claimed {
-                return Ok(SessionGuard {
+                return Ok(SessionGuard(Arc::new(Claim {
                     session_id: session_id.to_string(),
                     busy: self.busy.clone(),
-                });
+                })));
             }
             if Instant::now() >= deadline {
                 return Err(EngineError::SessionBusy(session_id.to_string()));
@@ -298,7 +307,7 @@ impl HarnessEngine {
         user_prompt: &str,
         stream_tx: Option<mpsc::UnboundedSender<TurnStreamEvent>>,
     ) -> Result<TurnOutcome, EngineError> {
-        let session_id = guard.session_id.as_str();
+        let session_id = guard.session_id();
         let summary = self.store.get_session_summary(session_id).await?;
 
         // The new message moves the conversation past these; approving one later must not run it.
@@ -353,6 +362,20 @@ impl HarnessEngine {
         .await
     }
 
+    /// Logs that a turn was cut short. Its future must be dropped already; `guard` keeps the
+    /// next turn out until this is written.
+    pub async fn record_stop(
+        &self,
+        guard: &SessionGuard,
+        stopped_by: &str,
+    ) -> Result<(), EngineError> {
+        let event = SessionEvent::TurnStopped {
+            stopped_by: stopped_by.into(),
+        };
+        self.store.append_event(guard.session_id(), event).await?;
+        Ok(())
+    }
+
     /// Statelessly resumes a parked turn after an operator approves or rejects a pending `ApprovalRequest`.
     pub async fn resolve_approval(
         &self,
@@ -378,7 +401,7 @@ impl HarnessEngine {
         note: Option<String>,
         stream_tx: Option<mpsc::UnboundedSender<TurnStreamEvent>>,
     ) -> Result<TurnOutcome, EngineError> {
-        let session_id = guard.session_id.as_str();
+        let session_id = guard.session_id();
         let summary = self.store.get_session_summary(session_id).await?;
         let workspace_root = PathBuf::from(&summary.workspace_root);
 
