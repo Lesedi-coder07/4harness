@@ -1,4 +1,4 @@
-//! Headless HTTP + SSE daemon (`harness serve`) and language-agnostic outbound
+//! Headless HTTP + SSE daemon (`4harness serve`) and language-agnostic outbound
 //! remote worker task-queue coordinator.
 
 use std::collections::HashMap;

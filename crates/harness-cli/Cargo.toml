@@ -3,10 +3,10 @@ name = "harness-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Single-binary developer CLI, interactive REPL, and HTTP/SSE daemon runner for Harness."
+description = "Single-binary developer CLI, interactive REPL, and HTTP/SSE daemon runner for 4Harness."
 
 [[bin]]
-name = "harness"
+name = "4harness"
 path = "src/main.rs"
 
 [dependencies]

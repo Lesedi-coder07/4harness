@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the `harness` binary onto your PATH so you can run it from any directory.
+# Install the `4harness` binary onto your PATH so you can run it from any directory.
 #
 #   ./install.sh            # build + install to ~/.cargo/bin (via `cargo install`)
 #   ./install.sh --uninstall
@@ -11,7 +11,7 @@ CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
 
 if [[ "${1:-}" == "--uninstall" ]]; then
   cargo uninstall harness-cli
-  echo "Removed harness binary. Config left in place at: $CONFIG_DIR"
+  echo "Removed 4harness binary. Config left in place at: $CONFIG_DIR"
   exit 0
 fi
 
@@ -20,7 +20,7 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> Building and installing harness (release)..."
+echo "==> Building and installing 4harness (release)..."
 cargo install --path "$REPO_DIR/crates/harness-cli" --locked --force
 
 # Global .env so the API key is found no matter which directory you run from.
@@ -40,12 +40,12 @@ fi
 
 case ":$PATH:" in
   *":$CARGO_BIN:"*)
-    echo "==> Done. Run \`harness doctor\` from any directory to verify."
+    echo "==> Done. Run \`4harness doctor\` from any directory to verify."
     ;;
   *)
     echo
     echo "NOTE: $CARGO_BIN is not on your PATH. Add this to your shell profile (~/.zshrc):"
     echo "    export PATH=\"$CARGO_BIN:\$PATH\""
-    echo "Then open a new terminal and run \`harness doctor\`."
+    echo "Then open a new terminal and run \`4harness doctor\`."
     ;;
 esac

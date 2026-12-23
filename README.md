@@ -1,8 +1,8 @@
-# ⚡ Harness
+# ⚡ 4Harness
 
 **100% Pure-Rust Enterprise AI Agent Runtime — single-binary speed, OS kernel sandboxing, and tamper-evident audit logs.**
 
-Harness compiles into **one zero-dependency 13 MB Rust binary (`harness`)** that runs interactively on developer laptops (`<5ms` startup, SQLite WAL, macOS Seatbelt OS sandboxing) **and** runs headlessly as an HTTP + SSE daemon (`harness serve`) inside self-hosted enterprise VPCs.
+4Harness compiles into **one zero-dependency 13 MB Rust binary (`4harness`)** that runs interactively on developer laptops (`<5ms` startup, SQLite WAL, macOS Seatbelt OS sandboxing) **and** runs headlessly as an HTTP + SSE daemon (`4harness serve`) inside self-hosted enterprise VPCs.
 
 ---
 
@@ -23,22 +23,22 @@ Harness compiles into **one zero-dependency 13 MB Rust binary (`harness`)** that
   - **Linear-Time `O(n)` DLP Redaction:** `Aho-Corasick` pre-filtered regex pipeline scrubs leaked API keys, AWS keys, GitHub PATs, Slack tokens, JWTs, and PEM private keys before tool outputs reach external LLMs or persisted logs.
   - **OS Kernel Sandboxing:** Dynamic macOS Seatbelt (`sandbox-exec`) profile restricts filesystem writes strictly to the workspace + temp directories and denies reads to `~/.ssh`, `~/.aws`, and `~/.gnupg`.
   - **Stateless Human-in-the-Loop (HITL) Gates:** Destructive commands (`git push --force`, `rm -rf`, `kubectl apply`, `terraform destroy`, `sudo`) pause execution cleanly without holding open sockets until approved.
-  - **SHA-256 Hash-Chained Audit Trail:** Every session event in SQLite WAL is cryptographically linked (`prev_hash` → `event_hash`) and verifiable via `harness sessions verify <id>`.
-- **Language-Agnostic HTTP + SSE Control Plane & Worker Queue (`harness serve`):** Any internal service (Rust, Python, Go, TypeScript, `curl`) can create sessions, stream SSE turns, resolve HITL approvals, or attach remote tool workers over plain HTTP + JSON + SSE.
+  - **SHA-256 Hash-Chained Audit Trail:** Every session event in SQLite WAL is cryptographically linked (`prev_hash` → `event_hash`) and verifiable via `4harness sessions verify <id>`.
+- **Language-Agnostic HTTP + SSE Control Plane & Worker Queue (`4harness serve`):** Any internal service (Rust, Python, Go, TypeScript, `curl`) can create sessions, stream SSE turns, resolve HITL approvals, or attach remote tool workers over plain HTTP + JSON + SSE.
 
 ---
 
 ## 60-Second Quickstart
 
-### 1. Install the `harness` Command
+### 1. Install the `4harness` Command
 
 ```bash
 ./install.sh
 ```
 
-This runs `cargo install` to put `harness` on your `PATH` (`~/.cargo/bin`), so you can launch it from **any directory** — no need to remember where the repo lives. It also creates a global config file at `~/.config/harness/.env` (override with `$HARNESS_HOME`). Re-run `./install.sh` after pulling updates; `./install.sh --uninstall` removes the binary.
+This runs `cargo install` to put `4harness` on your `PATH` (`~/.cargo/bin`), so you can launch it from **any directory** — no need to remember where the repo lives. It also creates a global config file at `~/.config/harness/.env` (override with `$HARNESS_HOME`). Re-run `./install.sh` after pulling updates; `./install.sh --uninstall` removes the binary.
 
-> Prefer not to install? `cargo build --release` outputs the binary to `./target/release/harness`.
+> Prefer not to install? `cargo build --release` outputs the binary to `./target/release/4harness`.
 
 ### 2. Configure Your OpenAI API Key
 
@@ -54,32 +54,32 @@ Precedence: shell environment > project `.env` > `~/.config/harness/.env`.
 Verify your environment, OS sandbox driver, and SQLite WAL store:
 
 ```bash
-harness doctor
+4harness doctor
 ```
 
 ### 3. Run One-Shot or the Terminal UI
 
 ```bash
 # One-shot streaming agent run against the current repository
-harness "Inspect the Rust workspace crates and summarize how policy redaction works"
+4harness "Inspect the Rust workspace crates and summarize how policy redaction works"
 
-# Or launch the interactive terminal UI (plain `harness` does the same)
-harness chat
+# Or launch the interactive terminal UI (plain `4harness` does the same)
+4harness chat
 
 # Choose a specific model or reasoning effort tier (/v1/responses is selected automatically on OpenAI)
-harness --model gpt-6.2-sol --reasoning-effort high "Find all trait definitions using grep_search"
+4harness --model gpt-6.2-sol --reasoning-effort high "Find all trait definitions using grep_search"
 ```
 
-The terminal UI streams formatted replies, shows each tool call with its output or diff, asks before gated actions, and keeps your normal terminal scrollback. Type `/` for the command menu (`/model`, `/effort`, `/key`, `/tools`, `/verify`, `/events`, `/session`, `/clear`, `/quit`). `esc` interrupts a turn, and `alt+enter` inserts a newline. Use `--plain` for the line-based REPL, which is also used when input or output is not a terminal.
+The terminal UI streams formatted replies, shows each tool call with its output or diff, asks before gated actions, and keeps your normal terminal scrollback. Type `/` for the command menu (`/model`, `/effort`, `/key`, `/tools`, `/verify`, `/events`, `/session`, `/clear`, `/quit`). `/model` opens a selector of the models your API key can use (type to filter, ↑/↓, enter), and `/model <name>` switches directly. `esc` interrupts a turn, and `alt+enter` inserts a newline. Use `--plain` for the line-based REPL, which is also used when input or output is not a terminal.
 
 ---
 
-## Headless HTTP + SSE Daemon (`harness serve`)
+## Headless HTTP + SSE Daemon (`4harness serve`)
 
 Start the daemon:
 
 ```bash
-harness serve --bind 127.0.0.1:4800
+4harness serve --bind 127.0.0.1:4800
 ```
 
 Create a session and stream live SSE events from any client or `curl`:
@@ -112,7 +112,7 @@ harness/
 │   ├── harness-storage/    # SQLite WAL append-only event store & history projector
 │   ├── harness-core/       # Parallel async turn engine & stateless HITL pause/resume
 │   ├── harness-server/     # Axum HTTP/SSE control plane & outbound remote worker queue
-│   └── harness-cli/        # Single-binary CLI, terminal UI, and `harness serve`
+│   └── harness-cli/        # Single-binary CLI, terminal UI, and `4harness serve`
 └── docs/
     ├── ARCHITECTURE.md     # Full Laptop + Customer VPC system design
     └── ROADMAP.md          # Phased roadmap (MCP host, Postgres/NATS, Cedar, K8s gVisor)

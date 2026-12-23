@@ -694,9 +694,11 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "harness-proto",
+ "percent-encoding",
  "regex",
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -799,6 +801,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-web"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "harness-policy",
+ "harness-proto",
+ "harness-providers",
+ "harness-sandbox",
+ "harness-tools",
+ "html5gum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -827,6 +851,12 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "html5gum"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab2ccf7fd3df0a813616f38ff8f557cdae34f06664ceb81a67241cc54bc2626"
 
 [[package]]
 name = "http"

@@ -1,4 +1,4 @@
-# Enterprise Agent Harness — System Architecture
+# 4Harness — System Architecture
 
 ## 1. Architectural Decision (ADR-001): Daemon-First Rust Core + TypeScript SDK & MCP
 
@@ -7,12 +7,12 @@ Given the three core product constraints:
 2. **Dual Deployment Topology:** Developer laptops (macOS, Linux, Windows) **and** self-hosted inside locked-down enterprise customer VPCs.
 3. **Dual Extensibility:** Built-in tools/workflows authored internally **and** custom tools, hooks, and workflows authored by enterprise customers.
 
-### Recommended Stack: **Rust Core Engine (`harnessd` / `harness`) + TypeScript SDK (`@harness/sdk`) + Native MCP**
+### Recommended Stack: **Rust Core Engine (`harnessd` / `4harness`) + TypeScript SDK (`@harness/sdk`) + Native MCP**
 
 | Dimension | Why Pure TS / Node+`napi-rs` Struggles Here | Why Pure Rust Struggles Here | How **Rust Core + TS SDK / MCP** Solves Both |
 | :--- | :--- | :--- | :--- |
 | **Customer VPC InfoSec & Ops** | `300MB–1GB` container images with deep `node_modules` trees trigger enterprise CVE scanners (Wiz, Prisma, Trivy) and struggle with air-gapped npm mirrors. | Passes CISO reviews easily (`~25MB` static `distroless` image, audited `Cargo.lock`). | Core cluster runs as a **single ~25MB zero-dependency Rust container**; optional customer TS workers run in isolated customer namespaces. |
-| **Dev Laptop Distribution** | Node/Bun runtime drift, `.node` native addon ABI mismatches, corporate proxy failures during postinstall scripts. | Single static binary (`<5ms` cold start, `brew` / `winget` / MDM push, auto-updater). | **`harness` ships as one static Rust binary**; Node/Bun is only invoked locally if a project defines `.harness/*.ts` extensions. |
+| **Dev Laptop Distribution** | Node/Bun runtime drift, `.node` native addon ABI mismatches, corporate proxy failures during postinstall scripts. | Single static binary (`<5ms` cold start, `brew` / `winget` / MDM push, auto-updater). | **`4harness` ships as one static Rust binary**; Node/Bun is only invoked locally if a project defines `.harness/*.ts` extensions. |
 | **Concurrency & Memory** | `100–250MB+` RAM baseline per worker process; GC pauses under heavy repo indexing or high SSE concurrency. | `tokio` multiplexes `1,000+` active streaming sessions in `<150MB` RAM with predictable tail latency. | Rust owns all SSE streaming, state machines, repo indexing, policy checks, and inline DLP scrubbing. |
 | **Customer Tool & Workflow DX** | Effortless (`Zod` schemas, npm SaaS SDKs, async/await). | High friction—asking enterprise app teams to compile Rust crates or WIT/WASM plugins kills adoption. | **`@harness/sdk` (TypeScript)** + **MCP** let customers write typed tools (`Zod`), hooks, and workflows in standard TS using any npm SDK. |
 
@@ -23,7 +23,7 @@ Given the three core product constraints:
 
 ## 2. High-Level System Topology
 
-One shared Rust core (`harness-core`) compiles into a single binary (`harness`) that operates in two modes via trait-swappable infrastructure backends:
+One shared Rust core (`harness-core`) compiles into a single binary (`4harness`) that operates in two modes via trait-swappable infrastructure backends:
 
 ```mermaid
 flowchart TD
@@ -77,7 +77,7 @@ flowchart TD
 
 To guarantee zero forked business logic between local CLI usage and self-hosted VPC clusters, `harness-core` depends strictly on five async Rust traits:
 
-| Trait Boundary | Dev Laptop Implementation (`harness` local) | Customer VPC Implementation (`harness serve --cluster`) |
+| Trait Boundary | Dev Laptop Implementation (`4harness` local) | Customer VPC Implementation (`4harness serve --cluster`) |
 | :--- | :--- | :--- |
 | **`EventStore`** | **SQLite** (WAL mode, embedded migrations, `FTS5` + `sqlite-vec`) stored at `~/.harness/state.db`. | **PostgreSQL 16+** (append-only hash-chained event table, JSONB snapshots, `pgvector`). |
 | **`StreamBus`** | In-process `tokio::sync::broadcast` channels + Unix Domain Socket (`~/.harness/daemon.sock`). | **Redis Streams** or **NATS JetStream** (live SSE reconnection across replicas, distributed cancel signals). |
@@ -178,7 +178,7 @@ Tools and workflows split cleanly across three execution tiers without requiring
    * Lets enterprise teams plug in any standard MCP server (written in Rust, Python, Go, or TypeScript) with zero custom SDK maintenance.
 3. **Tier 3 — Language-Agnostic Outbound Remote Workers (`/v1/workers/*`):**
    * Internal customer microservices in any language register JSON-Schema tools outbound over standard HTTP + SSE (`POST /v1/workers/register`, `GET /v1/workers/:id/tasks`, `POST /v1/workers/tasks/:task_id/complete`).
-   * Customer teams run custom domain logic inside their own Kubernetes service account and network boundary without rebuilding or touching `harness`.
+   * Customer teams run custom domain logic inside their own Kubernetes service account and network boundary without rebuilding or touching `4harness`.
 
 ### 4.4 Governance, Policy (`cedar-policy`), & Zero-Trust Credential Broker
 * **In-Process AWS Cedar Policy Evaluation:** Embed the official Rust `cedar-policy` crate to enforce fine-grained RBAC/ABAC rules in microseconds before every tool execution, file write, subagent spawn, or MCP call:
@@ -222,7 +222,7 @@ harness/
 │   ├── harness-mcp/                # Planned: Native Rust MCP client & host (stdio + Streamable HTTP)
 │   ├── harness-storage/            # SQLite WAL (laptop) + planned PostgreSQL & Redis/NATS (VPC)
 │   ├── harness-server/             # Axum HTTP/SSE control plane & outbound remote worker task queue
-│   └── harness-cli/                # Single-binary CLI, REPL, and `harness serve` daemon
+│   └── harness-cli/                # Single-binary CLI, REPL, and `4harness serve` daemon
 ├── deploy/                         # Planned: ~25MB distroless Docker + Customer VPC Helm chart
 └── evals/                          # Planned: Deterministic trajectory replay & throughput benchmarks
 ```

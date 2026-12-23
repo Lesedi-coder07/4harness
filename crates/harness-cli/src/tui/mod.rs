@@ -2,6 +2,7 @@
 //! and a boxed multi-line prompt.
 
 mod editor;
+mod picker;
 mod screen;
 mod text;
 
@@ -26,17 +27,20 @@ use harness_proto::{
     ApprovalRequest, PolicyDecision, ReasoningEffort, SessionEvent, TokenUsage, ToolCall,
     ToolResult, ToolSource, TurnStreamEvent,
 };
-use harness_providers::{ComposedHttpProvider, DynamicBearerAuth, OpenAiDialectKind};
+use harness_providers::{
+    ComposedHttpProvider, DynamicBearerAuth, OpenAiDialectKind, ProviderError,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use self::editor::Editor;
+use self::picker::Picker;
 use self::screen::Screen;
 use self::text::*;
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show commands and key bindings"),
-    ("/model", "Show or switch the model"),
+    ("/model", "Pick a model, or /model <name>"),
     ("/effort", "Set reasoning effort: none…xhigh, or default"),
     ("/key", "Set the OpenAI API key for this run"),
     ("/tools", "List available tools"),
@@ -71,7 +75,16 @@ struct Turn {
     started: Instant,
 }
 
+type ModelsHandle = JoinHandle<Result<Vec<String>, ProviderError>>;
+
+/// State of the `/model` selector.
+enum ModelMenu {
+    Loading(ModelsHandle),
+    Open(Picker),
+}
+
 struct App {
+    model_menu: Option<ModelMenu>,
     opts: TuiOptions,
     model: String,
     screen: Screen,
@@ -138,6 +151,7 @@ pub async fn run(opts: TuiOptions) -> Result<()> {
     let mut app = App {
         opts,
         model,
+        model_menu: None,
         screen: Screen::default(),
         editor: Editor::default(),
         out: Vec::new(),
@@ -173,6 +187,11 @@ pub async fn run(opts: TuiOptions) -> Result<()> {
                 Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
                     app.key(key).await?;
                 }
+                Some(Ok(Event::Paste(text))) if app.model_menu.is_some() => {
+                    if let Some(ModelMenu::Open(picker)) = &mut app.model_menu {
+                        picker.push(&text);
+                    }
+                }
                 Some(Ok(Event::Paste(text))) if app.approval.is_none() => {
                     app.editor.insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
                 }
@@ -190,6 +209,7 @@ pub async fn run(opts: TuiOptions) -> Result<()> {
                 }
                 None => app.finish_turn().await,
             },
+            models = next_models(&mut app.model_menu) => app.models_loaded(models),
             _ = tick.tick() => app.frame += 1,
         }
     }
@@ -207,6 +227,17 @@ async fn next_event(turn: &mut Option<Turn>) -> Option<TurnStreamEvent> {
     match turn {
         Some(t) => t.events.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Resolves once the model list requested by `/model` arrives.
+async fn next_models(menu: &mut Option<ModelMenu>) -> Result<Vec<String>, String> {
+    match menu {
+        Some(ModelMenu::Loading(handle)) => match handle.await {
+            Ok(result) => result.map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        },
+        _ => std::future::pending().await,
     }
 }
 
@@ -240,7 +271,7 @@ impl App {
         let mut lines = vec![
             vec![
                 span("✻ ", ACCENT_BOLD),
-                span("Welcome to Harness ", BOLD),
+                span("Welcome to 4Harness ", BOLD),
                 span(concat!("v", env!("CARGO_PKG_VERSION")), DIM),
             ],
             vec![],
@@ -546,7 +577,9 @@ impl App {
     async fn key(&mut self, key: KeyEvent) -> Result<()> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
-            if self.turn.is_some() || self.approval.is_some() {
+            if self.model_menu.is_some() {
+                self.close_model_menu();
+            } else if self.turn.is_some() || self.approval.is_some() {
                 self.interrupt();
             } else if !self.editor.is_empty() {
                 self.editor.clear();
@@ -565,6 +598,10 @@ impl App {
         if self.approval.is_some() {
             self.approval_key(key.code);
             return Ok(());
+        }
+
+        if self.model_menu.is_some() {
+            return self.model_key(key).await;
         }
 
         let matches = self.menu_matches();
@@ -606,6 +643,76 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn open_model_menu(&mut self) {
+        let provider = self.opts.provider.clone();
+        let handle = tokio::spawn(async move { provider.list_models().await });
+        self.model_menu = Some(ModelMenu::Loading(handle));
+    }
+
+    fn close_model_menu(&mut self) {
+        if let Some(ModelMenu::Loading(handle)) = self.model_menu.take() {
+            handle.abort();
+        }
+        self.detail(&format!("Kept model {}", self.model.clone()), DIM);
+    }
+
+    fn models_loaded(&mut self, models: Result<Vec<String>, String>) {
+        match models {
+            Ok(models) if !models.is_empty() => {
+                self.model_menu = Some(ModelMenu::Open(Picker::new(models, &self.model)));
+            }
+            other => {
+                self.model_menu = None;
+                let why = other.err().unwrap_or_else(|| "none returned".into());
+                let msg = format!(
+                    "Could not list models: {why}\nCurrent model is {}. Switch with /model <name>",
+                    self.model
+                );
+                self.detail(&sanitize(&msg), RED);
+            }
+        }
+    }
+
+    async fn model_key(&mut self, key: KeyEvent) -> Result<()> {
+        if key.code == KeyCode::Esc {
+            self.close_model_menu();
+            return Ok(());
+        }
+        let Some(ModelMenu::Open(picker)) = &mut self.model_menu else {
+            return Ok(());
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Up => picker.up(),
+            KeyCode::Down | KeyCode::Tab => picker.down(),
+            KeyCode::Backspace => picker.backspace(),
+            KeyCode::Char(c) if !ctrl => picker.push(&c.to_string()),
+            KeyCode::Enter => {
+                if let Some(model) = picker.choice() {
+                    self.model_menu = None;
+                    self.set_model(&model).await;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn set_model(&mut self, model: &str) {
+        let store = self.opts.engine.store().clone();
+        match store
+            .update_session_model(&self.opts.session_id, model)
+            .await
+        {
+            Ok(()) => {
+                self.model = model.to_string();
+                self.sync_dialect().await;
+                self.detail(&sanitize(&format!("Model set to {model}")), PLAIN);
+            }
+            Err(err) => self.detail(&err.to_string(), RED),
+        }
     }
 
     fn approval_key(&mut self, code: KeyCode) {
@@ -727,19 +834,8 @@ impl App {
                 help.push("↑/↓ history · esc interrupt · ctrl+c twice to exit".into());
                 self.detail(&help.join("\n"), PLAIN);
             }
-            "/model" if arg.is_empty() => {
-                let msg = format!("{} — switch with /model <name>", self.model);
-                self.detail(&msg, PLAIN);
-            }
-            "/model" => match engine.store().update_session_model(&session, arg).await {
-                Ok(()) => {
-                    self.model = arg.to_string();
-                    self.sync_dialect().await;
-                    let msg = format!("Model set to {arg}");
-                    self.detail(&msg, PLAIN);
-                }
-                Err(err) => self.detail(&err.to_string(), RED),
-            },
+            "/model" if arg.is_empty() => self.open_model_menu(),
+            "/model" => self.set_model(arg).await,
             "/effort" => {
                 use ReasoningEffort as E;
                 let next = match arg {
@@ -928,6 +1024,56 @@ impl App {
                 );
             }
             cursor = (start + choice, 0);
+        } else if let Some(menu) = &self.model_menu {
+            add(&mut live, &[]);
+            match menu {
+                ModelMenu::Loading(_) => {
+                    add(
+                        &mut live,
+                        &[
+                            span(format!("{} ", SPINNER[self.frame % SPINNER.len()]), ACCENT),
+                            span("Loading models…", ACCENT),
+                            span(" (esc to cancel)", DIM),
+                        ],
+                    );
+                    cursor = (live.len() - 1, 0);
+                }
+                ModelMenu::Open(picker) => {
+                    add(&mut live, &[span("Select a model", BOLD)]);
+                    let prompt = "  filter: ";
+                    let filter = sanitize(&picker.filter);
+                    cursor = (live.len(), prompt.len() + text::width(&filter));
+                    add(&mut live, &[span(prompt, DIM), span(filter, PLAIN)]);
+                    let (rows, selected) = picker.window();
+                    if rows.is_empty() {
+                        add(
+                            &mut live,
+                            &[span("  no match · enter uses the typed name", DIM)],
+                        );
+                    }
+                    for (i, model) in rows.iter().enumerate() {
+                        let (mark, style) = if i == selected {
+                            ("❯ ", ACCENT_BOLD)
+                        } else {
+                            ("  ", PLAIN)
+                        };
+                        let current = if *model == self.model { " ✔" } else { "" };
+                        add(
+                            &mut live,
+                            &[
+                                span(mark, style),
+                                span(sanitize(model), style),
+                                span(current, GREEN),
+                            ],
+                        );
+                    }
+                    let hint = format!(
+                        "  {} models · ↑/↓ move · enter select · esc cancel",
+                        picker.matches().len()
+                    );
+                    add(&mut live, &[span(hint, DIM)]);
+                }
+            }
         } else {
             if let Some(turn) = &self.turn {
                 add(&mut live, &[]);

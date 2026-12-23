@@ -1,4 +1,4 @@
-# Harness Configuration Example
+# 4Harness Configuration Example
 # Copy to `harness.toml` in your workspace or `~/.harness/config.toml`
 
 default_profile = "default"

@@ -1418,6 +1418,32 @@ impl ComposedHttpProvider {
         *self.dialect.write().await = next;
     }
 
+    /// Model IDs from `GET /models` that can drive an agent turn, newest first.
+    pub async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        let mut url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        if let Some(version) = &self.api_version {
+            url = format!("{url}?api-version={version}");
+        }
+        let mut headers = HeaderMap::new();
+        self.auth.apply_headers(&mut headers).await?;
+        let response = self
+            .client
+            .get(&url)
+            .headers(headers)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            return Err(ProviderError::Api {
+                status: status.as_u16(),
+                message: extract_api_error_message(&body),
+            });
+        }
+        parse_model_list(&body)
+    }
+
     /// Constructor for Azure OpenAI deployments using either `api-key` or Entra ID `AuthStrategy`.
     pub fn azure_openai(
         deployment_base_url: impl Into<String>,
@@ -1589,6 +1615,44 @@ impl ModelProvider for ComposedHttpProvider {
     }
 }
 
+fn parse_model_list(body: &str) -> Result<Vec<String>, ProviderError> {
+    #[derive(Deserialize)]
+    struct ModelList {
+        data: Vec<ModelEntry>,
+    }
+    #[derive(Deserialize)]
+    struct ModelEntry {
+        id: String,
+        #[serde(default)]
+        created: i64,
+    }
+
+    // The endpoint also lists embedding, speech, image and moderation models.
+    const NOT_CHAT: &[&str] = &[
+        "embedding",
+        "tts",
+        "whisper",
+        "transcribe",
+        "audio",
+        "realtime",
+        "dall-e",
+        "image",
+        "moderation",
+        "sora",
+    ];
+
+    let mut list: ModelList = serde_json::from_str(body)
+        .map_err(|err| ProviderError::Protocol(format!("invalid model list: {err}")))?;
+    list.data
+        .sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
+    Ok(list
+        .data
+        .into_iter()
+        .map(|model| model.id)
+        .filter(|id| !NOT_CHAT.iter().any(|kind| id.contains(kind)))
+        .collect())
+}
+
 fn extract_api_error_message(raw_body: &str) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(raw_body) {
         if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
@@ -1664,6 +1728,19 @@ impl ModelProvider for ScriptedMockProvider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_list_is_newest_first_and_chat_only() {
+        let body = r#"{"object":"list","data":[
+            {"id":"gpt-4.1","created":1},
+            {"id":"text-embedding-3-small","created":3},
+            {"id":"gpt-6.2-sol","created":2}
+        ]}"#;
+        assert_eq!(
+            super::parse_model_list(body).unwrap(),
+            vec!["gpt-6.2-sol", "gpt-4.1"]
+        );
+    }
+
     use super::*;
     use axum::{body::Body, extract::Request, routing::post, Router};
 

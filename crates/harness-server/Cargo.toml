@@ -3,7 +3,7 @@ name = "harness-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Axum HTTP/SSE control-plane server and outbound remote worker task-queue coordinator for Harness."
+description = "Axum HTTP/SSE control-plane server and outbound remote worker task-queue coordinator for 4Harness."
 
 [dependencies]
 harness-core.workspace = true

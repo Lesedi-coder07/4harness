@@ -1,4 +1,4 @@
-//! `harness` — Single-binary Enterprise Agent Harness CLI, interactive TUI, and HTTP+SSE daemon.
+//! `4harness` — Single-binary Enterprise Agent CLI, interactive TUI, and HTTP+SSE daemon.
 
 mod tui;
 
@@ -87,7 +87,7 @@ impl From<CliSandbox> for SandboxMode {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "harness",
+    name = "4harness",
     version,
     about = "Fast, security-hardened enterprise AI agent runtime (CLI + HTTP/SSE Daemon)"
 )]
@@ -139,7 +139,7 @@ struct Cli {
     #[arg(long, global = true)]
     plain: bool,
 
-    /// Direct one-shot prompt shortcut (`harness "explain this repository"`).
+    /// Direct one-shot prompt shortcut (`4harness "explain this repository"`).
     #[arg(value_name = "PROMPT")]
     prompt: Option<String>,
 
@@ -259,10 +259,10 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         (Some(Commands::Serve { bind }), _) => {
-            let engine = build_live_engine(&cli, &db_path)?;
+            let (engine, _) = build_live_engine(&cli, &db_path)?;
             let listener = tokio::net::TcpListener::bind(bind).await?;
             println!(
-                "{BOLD}{GREEN}⚡ Harness daemon listening on http://{bind}{RESET}\n  \
+                "{BOLD}{GREEN}⚡ 4Harness daemon listening on http://{bind}{RESET}\n  \
                  {DIM}Model:{RESET}     {}\n  \
                  {DIM}Sandbox:{RESET}   {}\n  \
                  {DIM}Workspace:{RESET} {}\n  \
@@ -276,7 +276,7 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         (Some(Commands::Run { prompt, session }), _) => {
-            let engine = build_live_engine(&cli, &db_path)?;
+            let (engine, _) = build_live_engine(&cli, &db_path)?;
             let session_id = match session {
                 Some(id) => id.clone(),
                 None => {
@@ -289,7 +289,7 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         (Some(Commands::Chat { session }), _) => {
-            let engine = build_live_engine(&cli, &db_path)?;
+            let (engine, provider) = build_live_engine(&cli, &db_path)?;
             let session_id = match session {
                 Some(id) => id.clone(),
                 None => {
@@ -298,11 +298,11 @@ async fn main() -> Result<()> {
                         .await?
                 }
             };
-            run_repl(&engine, &workspace, &db_path, &session_id, cli.yes).await?;
+            run_repl(&cli, &engine, &provider, &db_path, &session_id).await?;
             return Ok(());
         }
         (None, Some(direct_prompt)) => {
-            let engine = build_live_engine(&cli, &db_path)?;
+            let (engine, _) = build_live_engine(&cli, &db_path)?;
             let session_id = engine
                 .create_session(&workspace, Some(&cli.model), None)
                 .await?;
@@ -310,11 +310,11 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         (None, None) => {
-            let engine = build_live_engine(&cli, &db_path)?;
+            let (engine, provider) = build_live_engine(&cli, &db_path)?;
             let session_id = engine
                 .create_session(&workspace, Some(&cli.model), None)
                 .await?;
-            run_repl(&engine, &workspace, &db_path, &session_id, cli.yes).await?;
+            run_repl(&cli, &engine, &provider, &db_path, &session_id).await?;
             return Ok(());
         }
     }
@@ -336,7 +336,7 @@ fn global_config_dir() -> Option<PathBuf> {
 
 /// Load `.env` files without overriding variables already set in the shell.
 /// Precedence: shell env > project `.env` (cwd or ancestors) > global `~/.config/harness/.env`.
-/// The global file lets an installed `harness` binary run from any directory.
+/// The global file lets an installed `4harness` binary run from any directory.
 fn load_env_files() {
     let _ = dotenvy::dotenv();
     if let Some(global) = global_config_dir().map(|d| d.join(".env")) {
@@ -363,23 +363,19 @@ fn resolve_dialect(cli: &Cli) -> OpenAiDialectKind {
     OpenAiDialectKind::auto_for_endpoint(&cli.model, base_url)
 }
 
-fn build_live_engine(cli: &Cli, db_path: &Path) -> Result<Arc<HarnessEngine>> {
-    let dialect = resolve_dialect(cli);
-    let provider: Arc<dyn ModelProvider> = match &cli.api_key {
-        Some(key) => Arc::new(ComposedHttpProvider::openai_from_key(
-            key,
-            &cli.model,
-            dialect,
-            cli.base_url.clone(),
-        )?),
-        None => Arc::new(ComposedHttpProvider::openai_from_env(
-            &cli.model,
-            dialect,
-            cli.base_url.clone(),
-        )?),
-    };
+type LiveEngine = (Arc<HarnessEngine>, Arc<ComposedHttpProvider>);
 
-    assemble_engine(cli, db_path, provider)
+fn build_live_engine(cli: &Cli, db_path: &Path) -> Result<LiveEngine> {
+    let dialect = resolve_dialect(cli);
+    let provider = Arc::new(match &cli.api_key {
+        Some(key) => {
+            ComposedHttpProvider::openai_from_key(key, &cli.model, dialect, cli.base_url.clone())?
+        }
+        None => ComposedHttpProvider::openai_from_env(&cli.model, dialect, cli.base_url.clone())?,
+    });
+
+    let engine = assemble_engine(cli, db_path, provider.clone())?;
+    Ok((engine, provider))
 }
 
 fn assemble_engine(
@@ -607,20 +603,24 @@ fn prompt_user_for_approval(approval: &ApprovalRequest, auto_approve: bool) -> R
 }
 
 async fn run_repl(
+    cli: &Cli,
     engine: &HarnessEngine,
-    workspace: &Path,
+    provider: &ComposedHttpProvider,
     db_path: &Path,
     session_id: &str,
-    auto_approve: bool,
 ) -> Result<()> {
+    let summary = engine.get_session(session_id).await?;
+    let workspace = summary.workspace_root.clone();
+    let mut model = summary.model;
+    sync_dialect(cli, provider, &model).await;
     println!(
-        "{BOLD}⚡ Harness v{}{RESET} · model={CYAN}{}{RESET} · sandbox={GREEN}{}{RESET}\n\
+        "{BOLD}⚡ 4Harness v{}{RESET} · model={CYAN}{}{RESET} · sandbox={GREEN}{}{RESET}\n\
          {DIM}Workspace: {} · Session: {session_id}{RESET}\n\
-         {DIM}Type a prompt, or `/tools`, `/verify`, `/events`, `/session`, `/quit`.{RESET}\n",
+         {DIM}Type a prompt, or `/model`, `/tools`, `/verify`, `/events`, `/session`, `/quit`.{RESET}\n",
         env!("CARGO_PKG_VERSION"),
-        engine.provider().default_model(),
+        model,
         engine.sandbox_driver_name(),
-        workspace.display(),
+        workspace,
     );
 
     let stdin = io::stdin();
@@ -641,9 +641,32 @@ async fn run_repl(
 
         match input {
             "/quit" | "/exit" => break,
+            command if command == "/model" || command.starts_with("/model ") => {
+                let mut choice = command["/model".len()..].trim().to_string();
+                if choice.is_empty() {
+                    choice = prompt_for_model(provider, &model).await?;
+                }
+                if choice.is_empty() {
+                    println!("  Kept model {model}");
+                    continue;
+                }
+                match engine
+                    .store()
+                    .update_session_model(session_id, &choice)
+                    .await
+                {
+                    Ok(()) => {
+                        model = choice;
+                        sync_dialect(cli, provider, &model).await;
+                        println!("  {GREEN}Model set to {model}{RESET}");
+                    }
+                    Err(err) => eprintln!("{RED}✗ {err}{RESET}"),
+                }
+            }
             "/help" => {
                 println!(
-                    "  {CYAN}/tools{RESET}    List active native & remote tools\n  \
+                    "  {CYAN}/model{RESET}    Pick a model, or /model <name>\n  \
+                     {CYAN}/tools{RESET}    List active native & remote tools\n  \
                      {CYAN}/verify{RESET}   Cryptographically verify this session's SHA-256 event hash chain\n  \
                      {CYAN}/events{RESET}   Show persisted event envelopes for this session\n  \
                      {CYAN}/session{RESET}  Show session metadata & SQLite WAL location\n  \
@@ -681,15 +704,15 @@ async fn run_repl(
             "/session" => {
                 println!(
                     "  Session:   {session_id}\n  Model:     {}\n  Sandbox:   {}\n  Workspace: {}\n  Database:  {}",
-                    engine.provider().default_model(),
+                    model,
                     engine.sandbox_driver_name(),
-                    workspace.display(),
+                    workspace,
                     db_path.display()
                 );
             }
             prompt => {
                 if let Err(err) =
-                    execute_interactive_turn(engine, session_id, prompt, auto_approve).await
+                    execute_interactive_turn(engine, session_id, prompt, cli.yes).await
                 {
                     eprintln!("{RED}Turn failed: {err}{RESET}");
                 }
@@ -698,6 +721,44 @@ async fn run_repl(
     }
 
     Ok(())
+}
+
+/// Keep the wire dialect matched to the model unless the operator pinned one.
+async fn sync_dialect(cli: &Cli, provider: &ComposedHttpProvider, model: &str) {
+    let kind = cli
+        .dialect
+        .map(Into::into)
+        .unwrap_or_else(|| OpenAiDialectKind::auto_for_endpoint(model, cli.base_url.as_deref()));
+    provider.set_dialect_kind(kind).await;
+}
+
+/// Numbered model list for the line REPL. An empty answer keeps the current model.
+async fn prompt_for_model(provider: &ComposedHttpProvider, current: &str) -> Result<String> {
+    let models = match provider.list_models().await {
+        Ok(models) => models,
+        Err(err) => {
+            eprintln!("{RED}Could not list models: {err}{RESET}");
+            eprintln!("  Current model is {current}. Switch with /model <name>");
+            return Ok(String::new());
+        }
+    };
+    for (i, id) in models.iter().enumerate() {
+        let mark = if id == current { " ✔" } else { "" };
+        println!("  {:>3}. {id}{GREEN}{mark}{RESET}", i + 1);
+    }
+    print!("{BOLD}Number or name (enter to cancel): {RESET}");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let answer = answer.trim();
+    Ok(match answer.parse::<usize>() {
+        Ok(n) => n
+            .checked_sub(1)
+            .and_then(|i| models.get(i))
+            .cloned()
+            .unwrap_or_default(),
+        Err(_) => answer.to_string(),
+    })
 }
 
 async fn run_session_command(store: &SqliteEventStore, cmd: &SessionCommands) -> Result<()> {
@@ -734,7 +795,7 @@ async fn run_session_command(store: &SqliteEventStore, cmd: &SessionCommands) ->
 }
 
 fn run_doctor(cli: &Cli, workspace: &Path, db_path: &Path) -> Result<()> {
-    println!("{BOLD}Harness Environment Doctor{RESET}");
+    println!("{BOLD}4Harness Environment Doctor{RESET}");
     let key_opt = cli
         .api_key
         .clone()

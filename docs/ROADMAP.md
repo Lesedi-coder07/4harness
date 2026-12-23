@@ -1,4 +1,4 @@
-# Enterprise Agent Harness — Implementation Roadmap
+# 4Harness — Implementation Roadmap
 
 This roadmap sequences construction so you ship a **blazing-fast single-binary CLI/daemon early**, unlock **TypeScript/MCP extensibility** next, and layer **Customer VPC scale & CISO-grade governance** onto the exact same core without rewrites.
 
@@ -19,7 +19,7 @@ This roadmap sequences construction so you ship a **blazing-fast single-binary C
 ---
 
 ## Phase 1: Fast Local Engine, Model Gateway & Single-Binary CLI (Weeks 3–6)
-**Goal:** Dogfoodable local developer harness (`harness` single binary) that already feels noticeably faster than Node-based CLIs.
+**Goal:** Dogfoodable local developer harness (`4harness` single binary) that already feels noticeably faster than Node-based CLIs.
 
 * [ ] **Unified SSE Model Gateway (`harness-providers`):**
   * Direct `reqwest` + `eventsource-stream` adapters for **Anthropic** (including thinking blocks + prompt caching) and **OpenAI Responses API**.
@@ -33,7 +33,7 @@ This roadmap sequences construction so you ship a **blazing-fast single-binary C
 * [ ] **CLI & Editor Protocol (`harness-cli` + `harness-server`):**
   * Interactive CLI/TUI + headless `--json` CI mode + **ACP (Agent Client Protocol)** stdio server so editors (VS Code, Zed, T3 Code) can drive the engine immediately.
 
-**Exit Criterion:** Single static `harness` binary runs end-to-end coding tasks locally on macOS/Linux with `<10ms` startup, crash-resumable SQLite sessions, and OS-enforced workspace write isolation.
+**Exit Criterion:** Single static `4harness` binary runs end-to-end coding tasks locally on macOS/Linux with `<10ms` startup, crash-resumable SQLite sessions, and OS-enforced workspace write isolation.
 
 ---
 
@@ -48,7 +48,7 @@ This roadmap sequences construction so you ship a **blazing-fast single-binary C
 * [ ] **Client SDK Methods:**
   * Typed TS control-plane client (`client.sessions.create()`, `client.sessions.stream()`, `client.approvals.resolve()`) for building custom web UIs, Slack bots, and CI integrations.
 
-**Exit Criterion:** An external developer installs `@harness/sdk`, defines 3 custom Zod-validated SaaS tools and a lifecycle guardrail in TypeScript, and runs them seamlessly against both local `harness` CLI and a remote `harness serve` daemon.
+**Exit Criterion:** An external developer installs `@harness/sdk`, defines 3 custom Zod-validated SaaS tools and a lifecycle guardrail in TypeScript, and runs them seamlessly against both local `4harness` CLI and a remote `4harness serve` daemon.
 
 ---
 
@@ -125,4 +125,4 @@ This roadmap sequences construction so you ship a **blazing-fast single-binary C
 4. **License & Open-Core Boundary (if commercial):**
    * Decide early which crates are Apache-2.0/MIT (e.g., `harness-core`, `@harness/sdk`, `harness-cli`) vs. Enterprise-licensed (`harness-policy` Cedar/DLP, SSO/OBO, SIEM audit, VPC cluster HA) so crate boundaries match licensing cleanly.
 5. **Project / Binary Name:**
-   * Confirm CLI & package naming (`harness` / `harnessd` / `@harness/sdk` or your product brand name) before initializing `Cargo.toml` and `package.json`.
+   * Confirm CLI & package naming (`4harness` / `harnessd` / `@harness/sdk` or your product brand name) before initializing `Cargo.toml` and `package.json`.

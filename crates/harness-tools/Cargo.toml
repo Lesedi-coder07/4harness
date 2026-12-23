@@ -3,7 +3,7 @@ name = "harness-tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "High-speed native Rust built-in tools (embedded ripgrep search, fuzzy file patcher, directory walker, and sandboxed shell) for Harness."
+description = "High-speed native Rust built-in tools (embedded ripgrep search, fuzzy file patcher, directory walker, and sandboxed shell) for 4Harness."
 
 [dependencies]
 harness-policy.workspace = true
