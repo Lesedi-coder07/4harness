@@ -1,0 +1,6 @@
+*.mp4
+*.wav
+node_modules/
+out/
+tools/
+!source/tools/

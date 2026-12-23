@@ -1,0 +1,19 @@
+{
+ "bpm": 90, "beats": 152,
+ "sections": {"horse":0,"river":8,"bolt":14,"mind":20,"inside":30,"dark":39,"questions":44,"choice":49,"blind":54,"behind":56.25,"three":60,"fourth":70,"reveal":76,"fleet":84,"secrets":92,"gate":98,"proof":110,"verify":114.5,"model":120,"walls":122.5,"rules":125,"finale":128,"run":136,"end":144},
+ "vo": [
+  ["The horse.",0.75],["We gave it reins.",3.00],
+  ["The river.",5.72],["We gave it a wheel.",7.30],
+  ["Lightning.",10.00],["We gave it a wire.",11.40],
+  ["Then we made a mind",14.45],["and gave it our passwords.",16.85],
+  ["It reads our code.",20.20],["It holds our keys.",22.20],["It works while we sleep.",24.20],["And no one can see what it's doing.",26.35],
+  ["So the biggest companies on earth get two choices.",33.00],["Fly blind.",36.02],["Or fall behind.",37.62],
+  ["Three times, we met a power greater than our own.",40.20],["Three times, we built it a harness.",43.72],["This… is the fourth.",46.70],
+  ["Four Harness.",52.00],
+  ["See every agent, everywhere.",56.35],["Keep every secret, secret.",61.55],
+  ["And when it's about to do something you can't undo",65.60],["it waits for you.",69.65],
+  ["Every step, recorded.",73.60],["Every record, provable.",76.70],
+  ["Any model.",80.12],["Inside your walls.",81.88],["Under your rules.",83.55],
+  ["A mind.",85.62],["We gave it a harness.",86.95],["Now",88.75],["let it run.",89.72],["Take the reins.",97.45]
+ ]
+}

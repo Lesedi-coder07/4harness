@@ -1,0 +1,8 @@
+"""Do picture events and sound events happen together? Frame-difference peaks against audio onsets at the moments that must hit."""
+import subprocess,sys;from lib import *;import soundfile as sf
+FF=ROOT+'/../../tools/node_modules/ffmpeg-static/ffmpeg';V=sys.argv[1:];W,H,FPS=96,54,int(30)
+F=np.concatenate([np.frombuffer(subprocess.run([FF,'-v','error','-i',v,'-vf',f'scale={W}:{H}','-pix_fmt','gray','-f','rawvideo','-'],capture_output=True).stdout,'uint8').reshape(-1,H,W) for v in V]).astype('float32');d=np.r_[0,abs(np.diff(F,axis=0)).mean((1,2))]
+x,_=sf.read(ROOT+'/out/bed.wav',dtype='float32');m=x.mean(1);h=240;e=np.sqrt(np.convolve(m**2,np.ones(480)/480,'same')[::h]+1e-9);l=20*np.log10(e);on=np.r_[np.zeros(4),np.maximum(0,l[4:]-l[:-4])]
+print('event                    planned  picture   sound   gap ms')
+for nm,t,w in(('lightning strike',9.333,.12),('second strike',10.62,.12),('question 1',29.333,.1),('question 2',30.0,.1),('question 3',30.667,.1),('question 4',31.333,.1),('horse returns',40.0,.1),('river returns',41.46,.1),('bolt returns',42.2,.1),('reveal',50.667,.1),('interface cut',64.0,.1),('gate',68.0,.12),('walls',81.667,.1),('policy',83.333,.1),('finale black',85.333,.1),('run',90.667,.1),('rein cut',91.333,.1),('wheel cut',92.0,.1),('wire cut',92.667,.1),('fleet cut',93.333,.1),('sunrise cut',94.0,.1),('end card',96.0,.1)):
+    i=np.arange(int((t-w)*FPS),int((t+w)*FPS)+2);p=i[d[i].argmax()]/FPS;j=np.arange(int((t-w)*SR/h),int((t+w)*SR/h)+1);a=j[on[j].argmax()]*h/SR;print(f'{nm:22} {t:8.3f} {p:8.3f} {a:8.3f} {1000*(a-p):7.0f}   (picture step {d[i].max():5.1f}, sound step {on[j].max():4.1f} dB)')

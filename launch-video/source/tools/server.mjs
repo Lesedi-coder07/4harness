@@ -1,0 +1,14 @@
+// Static server + raw frame sink. Frames arrive in order per job and go straight into ffmpeg.
+import http from 'node:http';import fs from 'node:fs';import path from 'node:path';import {spawn} from 'node:child_process';import crypto from 'node:crypto';
+export const ROOT=path.resolve(import.meta.dirname,'..'),FF=path.resolve(ROOT,'../tools/node_modules/ffmpeg-static/ffmpeg');
+const MIME={'.html':'text/html','.js':'text/javascript','.mjs':'text/javascript','.json':'application/json','.woff2':'font/woff2','.png':'image/png','.jpg':'image/jpeg','.webp':'image/webp','.css':'text/css','.svg':'image/svg+xml'};
+export function serve(jobs={}){return new Promise(r=>{const s=http.createServer((q,a)=>{const u=new URL(q.url,'http://x');
+  const f=path.join(ROOT,decodeURIComponent(u.pathname==='/'?'/index.html':u.pathname));if(!f.startsWith(ROOT)||!fs.existsSync(f)||fs.statSync(f).isDirectory()){a.writeHead(404).end();return}
+  a.writeHead(200,{'content-type':MIME[path.extname(f)]||'application/octet-stream','cache-control':'no-store'});fs.createReadStream(f).pipe(a)});
+  // just enough WebSocket to receive binary frames in order and acknowledge each one
+  s.on('upgrade',(q,k)=>{const j=jobs[q.url.split('/')[2]];k.setNoDelay(true);k.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+crypto.createHash('sha1').update(q.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')+'\r\n\r\n');
+    let head=Buffer.alloc(0),st=null,parts=[],fin=false;const emit=()=>{const b=Buffer.concat(parts);parts=[];const ok=j.stdin.write(b),ack=()=>k.writable&&k.write(Buffer.from([0x82,1,1]));ok?ack():j.stdin.once('drain',ack)};
+    k.on('error',()=>{});k.on('data',d=>{while(d.length){if(!st){head=Buffer.concat([head,d]);if(head.length<2)return;let L=head[1]&127,o=2;if(L===126)o=4;if(L===127)o=10;if(head.length<o+4)return;if(L===126)L=head.readUInt16BE(2);if(L===127)L=Number(head.readBigUInt64BE(2));st={op:head[0]&15,fin:head[0]>>7,m:head.subarray(o,o+4),L,at:0,buf:Buffer.allocUnsafe(L)};d=head.subarray(o+4);head=Buffer.alloc(0);if(st.op===8){k.end();return}}
+      const n=Math.min(d.length,st.L-st.at);d.copy(st.buf,st.at,0,n);st.at+=n;d=d.subarray(n);if(st.at===st.L){const b=st.buf,m=st.m;if(m.readUInt32LE(0)){const w=new Uint32Array(b.buffer,b.byteOffset-(b.byteOffset%4),0);const key=m.readUInt32LE(0),full=b.length>>2;if(b.byteOffset%4===0){const u=new Uint32Array(b.buffer,b.byteOffset,full);for(let i=0;i<full;i++)u[i]^=key;for(let i=full*4;i<b.length;i++)b[i]^=m[i&3]}else for(let i=0;i<b.length;i++)b[i]^=m[i&3]}parts.push(b);if(st.fin)emit();st=null}else return}})});
+  s.listen(0,'127.0.0.1',()=>r({port:s.address().port,close:()=>s.close()}))})}
+export function ff(args){const p=spawn(FF,['-hide_banner','-loglevel','error','-y',...args],{stdio:['pipe','inherit','inherit']});p.done=new Promise((r,j)=>p.on('close',c=>c?j(new Error('ffmpeg '+c)):r()));return p}

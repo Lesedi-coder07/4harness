@@ -1,0 +1,2 @@
+import {mind} from '../mind.js';import {cam} from '../lib3d.js';import {SCALE,look} from '../core.js';
+export default async()=>{const m=mind(),c=cam(34);return{dur:6,draw(t){look.bloom=.6;look.vig=.35;const st=Math.floor(t+1e-6);c.shot([0,.3,16],[0,0,0]);m.draw(c,{time:4+t*2,scale:SCALE,...[{radius:.5,grow:.4},{radius:2.6},{radius:2.8,reach:.5},{radius:3,order:.35},{radius:3,order:1,lime:1},{radius:3,lime:1}][st]})}}}

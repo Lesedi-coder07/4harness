@@ -1,0 +1,6 @@
+import {corridor,rings,tower} from '../inside.js';import {mind} from '../mind.js';import {cam} from '../lib3d.js';import {uiCam} from '../ui.js';import {glass4,paper} from '../glyph.js';import {SCALE,look,fill} from '../core.js';
+export default async()=>{const co=corridor(),ri=rings(),to=await tower(),m=mind(),g=glass4(),c=cam(50),c2=cam(34),c3=cam(26);return{dur:9,msaa:t=>t>=8,draw(t){const st=Math.floor(t+1e-6);look.bloom=.55;look.vig=.4;
+  if(st<2){const z=-st*18;c.shot([.6,.3,z+8],[-.2,0,z-20],.08);co.draw(c,{head:z-3,time:3+t})}
+  else if(st<4){c2.shot([0,.6,15],[0,0,0]);m.draw(c2,{time:5+t,radius:2.1,alpha:.7});ri.draw(c2,{items:[{R:3.1,h:.21,spin:t*.05,a:1,rx:.32,rz:.18},{R:3.9,h:.25,spin:-t*.05,a:1,rx:-.38,rz:-.42},{R:4.8,h:.24,spin:t*.04,a:1,rx:.16,rz:.62},{R:5.6,h:.22,spin:-t*.03,a:.9,rx:.5,rz:-.12}].map((k,i)=>({...k,R:k.R*(st===3?.8:1)}))})}
+  else if(st<8){look.bloom=st<6?.4:0;look.film=st<6?1:0;const cc=uiCam({zoom:[.62,.2,.22,.13][st-4],ry:[-.35,-.25,-.12,0][st-4],rx:[.08,.1,.05,0][st-4]});if(st>=6)fill([.93,.94,.915]);to.draw(cc,{time:t*3,lit:st===6?7:st===7?60:-1})}
+  else{Object.assign(look,{film:0,bloom:0,vig:0,grain:.01});paper();c3.shot([0,0,36],[0,0,0]);g.draw(c3,{t,s:1.05,yaw:-.62+(t-8)*.8,shadow:.25,sh:[0,-420,420,40]})}}}}
