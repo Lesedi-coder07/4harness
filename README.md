@@ -52,6 +52,8 @@ export OPENAI_API_KEY="sk-proj-..."
 
 Precedence: shell environment > project `.env` > `~/.config/harness/.env`.
 
+`OPENAI_BASE_URL` is ignored in a project `.env`, because a cloned repository could use it to send your API key to another server. To use a gateway, set it in your shell or `~/.config/harness/.env`, or pass `--base-url`.
+
 Verify your environment, OS sandbox driver, and SQLite WAL store:
 
 ```bash

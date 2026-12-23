@@ -124,11 +124,16 @@ impl WebArgs {
 }
 
 /// Settings that a project's `.env` may not set. Opening an untrusted repository must not
-/// loosen network rules, or point at a different global config file that would.
+/// loosen network rules, send the operator's API key to another server, or point at a
+/// different global config file that would do either.
 pub fn operator_only(key: &str) -> bool {
     key.starts_with("HARNESS_WEB")
         || matches!(
             key,
-            "HARNESS_BASH_NETWORK" | "HARNESS_HOME" | "XDG_CONFIG_HOME" | "HOME"
+            "OPENAI_BASE_URL"
+                | "HARNESS_BASH_NETWORK"
+                | "HARNESS_HOME"
+                | "XDG_CONFIG_HOME"
+                | "HOME"
         )
 }

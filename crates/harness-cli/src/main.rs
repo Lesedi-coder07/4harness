@@ -343,7 +343,7 @@ fn global_config_dir() -> Option<PathBuf> {
 /// Load `.env` files without overriding variables already set in the shell.
 /// Precedence: shell env > project `.env` (cwd or ancestors) > global `~/.config/harness/.env`.
 /// The global file lets an installed `4harness` binary run from any directory.
-/// Network policy is only read from the shell or global file, never from a project.
+/// Network policy and the API base URL are never read from a project; see `web::operator_only`.
 fn load_env_files() {
     if let Ok(vars) = dotenvy::dotenv_iter() {
         for (key, value) in vars.map_while(Result::ok) {
@@ -929,12 +929,13 @@ mod tests {
     }
 
     #[test]
-    fn project_env_cannot_loosen_network_policy() {
+    fn project_env_cannot_loosen_network_policy_or_redirect_the_api_key() {
         for key in [
             "HARNESS_WEB",
             "HARNESS_WEB_ALLOW",
             "HARNESS_BASH_NETWORK",
             "HARNESS_HOME",
+            "OPENAI_BASE_URL",
         ] {
             assert!(web::operator_only(key), "{key}");
         }
