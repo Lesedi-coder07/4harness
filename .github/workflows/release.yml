@@ -1,0 +1,91 @@
+name: Release
+
+# Push a tag such as `v0.1.0` to build and publish a release. Pull requests that touch the
+# release files, and manual runs, build and test everything without publishing.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml", "install.sh"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Oldest macOS version the binaries support.
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the crate version
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+      - name: Install the musl C compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install the Rust target
+        run: rustup update stable && rustup default stable && rustup target add "$TARGET"
+      - run: cargo test --workspace --locked --target "$TARGET"
+      - run: cargo build --release --locked -p harness-cli --target "$TARGET"
+      - name: Package
+        run: |
+          name="4harness-$TARGET"
+          mkdir -p "stage/$name" dist
+          cp "target/$TARGET/release/4harness" README.md LICENSE .env.example harness.example.toml "stage/$name/"
+          tar -czf "dist/$name.tar.gz" -C stage "$name"
+          cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Install the package and run it
+        run: |
+          export HARNESS_DOWNLOAD_URL="file://$PWD/dist"
+          export HARNESS_INSTALL_DIR="$RUNNER_TEMP/bin" HARNESS_HOME="$RUNNER_TEMP/config"
+          sh install.sh
+          "$HARNESS_INSTALL_DIR/4harness" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          # `v0.2.0-beta.1` and similar never become the "latest" release.
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/* install.sh \
+            --verify-tag --generate-notes "${flags[@]}"
