@@ -27,7 +27,7 @@ use harness_core::{EngineError, HarnessEngine, TurnOutcome};
 use harness_policy::CAN_RUN_ANYTHING;
 use harness_proto::{
     ApprovalRequest, PolicyDecision, ReasoningEffort, SessionEvent, TokenUsage, ToolCall,
-    ToolResult, ToolSource, TurnStreamEvent,
+    ToolResult, ToolSource, TurnStreamEvent, MCP_TOOL_PREFIX,
 };
 use harness_providers::{ComposedHttpProvider, ProviderError};
 use tokio::sync::mpsc;
@@ -65,6 +65,9 @@ pub struct TuiOptions {
     pub workspace: PathBuf,
     pub db_path: PathBuf,
     pub auto_approve: bool,
+    pub mcp_servers: Vec<String>,
+    /// Reports servers that could not be used.
+    pub mcp_problems: mpsc::UnboundedReceiver<String>,
 }
 
 type TurnHandle = JoinHandle<Result<TurnOutcome, EngineError>>;
@@ -212,6 +215,9 @@ pub async fn run(opts: TuiOptions) -> Result<()> {
                 None => app.finish_turn().await,
             },
             models = next_models(&mut app.model_menu) => app.models_loaded(models),
+            Some(problem) = app.opts.mcp_problems.recv() => {
+                app.note("mcp", YELLOW, &problem, YELLOW);
+            }
             _ = tick.tick() => app.frame += 1,
         }
     }
@@ -287,6 +293,10 @@ impl App {
         self.note("guard", DIM, &guard, PLAIN);
         let root = self.opts.workspace.display().to_string();
         self.note("root", DIM, &root, PLAIN);
+        if !self.opts.mcp_servers.is_empty() {
+            let servers = self.opts.mcp_servers.join(", ");
+            self.note("mcp", DIM, &servers, PLAIN);
+        }
         if self.opts.endpoint.key().is_some_and(|key| !key.has_token()) {
             self.note("key", YELLOW, "not set, add one with /key", YELLOW);
         }
@@ -1182,6 +1192,7 @@ fn tool_label(name: &str) -> (&'static str, bool) {
         "bash" => ("run", true),
         "web_fetch" => ("fetch", true),
         "web_search" => ("search", true),
+        name if name.starts_with(MCP_TOOL_PREFIX) => ("mcp", false),
         _ => ("tool", false),
     }
 }

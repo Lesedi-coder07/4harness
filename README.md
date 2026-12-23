@@ -20,6 +20,7 @@
   | `edit_file` | Exact + whitespace-normalized fuzzy block patcher with colored unified diffs |
   | `bash` | OS-sandboxed command runner with timeout enforcement and automatic credential env stripping |
 - **Governed Web Access:** `web_fetch` reads one page as Markdown and `web_search` finds pages with citations. See [Web Access](#web-access).
+- **MCP Servers:** Use tools from any stdio or Streamable HTTP server, behind the same approvals and audit log. See [MCP Servers](#mcp-servers).
 - **Defense-in-Depth Enterprise Security:**
   - **Child Env Secret Stripping:** `OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`, and `*_API_KEY` / `*_SECRET` variables are stripped from every `bash` tool subprocess—prompt injection running `env` cannot exfiltrate host credentials.
   - **Linear-Time `O(n)` DLP Redaction:** `Aho-Corasick` pre-filtered regex pipeline scrubs leaked API keys, AWS keys, GitHub PATs, Slack tokens, JWTs, and PEM private keys before tool outputs reach external LLMs or persisted logs.
@@ -173,7 +174,54 @@ To let your project's usual commands through, name their prefixes:
 
 A prefix covers everything that starts with it, and `cargo test` runs whatever code is in the tests. Riskier commands such as `rm -rf`, `git push --force`, and `terraform destroy` ask even when a prefix matches. `HARNESS_BASH_ALLOW` is ignored in a project's `.env`.
 
+[MCP tools](#mcp-servers) ask too, unless you list them in `allow_tools`.
+
 Tools cannot read or write secret `.env` files (`.env.example` is fine). On macOS the sandbox enforces this for every command, so a program that loads `.env` itself fails when the agent runs it.
+
+---
+
+## MCP Servers
+
+4Harness can use the tools of [Model Context Protocol](https://modelcontextprotocol.io) servers. Add them to `~/.config/harness/config.toml`:
+
+```toml
+[mcp_servers.files]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "{workspace}"]
+allow_tools = ["read_text_file", "list_directory"]
+
+[mcp_servers.github]
+url = "https://api.githubcopilot.com/mcp/"
+auth = { type = "bearer_env", env = "GITHUB_PAT" }
+tools = ["search_code", "issue_read", "list_issues"]
+```
+
+```bash
+4harness mcp        # connects to every server and lists its tools
+4harness --mcp off  # runs without any servers
+```
+
+The model sees each tool as `mcp__<server>__<tool>`.
+
+| Setting | Meaning |
+| :--- | :--- |
+| `command`, `args` | Program to start. It speaks MCP on stdin and stdout. `{workspace}` in `args` or `cwd` is the directory 4Harness works in |
+| `env_vars` | Names of your environment variables to pass on, such as API keys |
+| `env` | Variables to set, with their values |
+| `cwd` | Where the program runs (default: the directory of `config.toml`) |
+| `url` | Streamable HTTP address, instead of `command` |
+| `auth`, `headers` | Credentials, as for [endpoints](#private-cloud-and-self-hosted-models), and extra headers |
+| `tools` | Offers only these tools. Every tool's description is sent to the model with each request, so this saves tokens |
+| `allow_tools` | Tools that run without asking. `["*"]` allows all of them |
+| `startup_timeout_secs`, `tool_timeout_secs` | Defaults: 30 and 120 |
+
+Things to know:
+
+- **Every call asks first** unless the tool is in `allow_tools`. What a server says about its own tools, such as being read-only, does not change that. A call whose arguments contain a recognizable credential always asks.
+- **Servers run outside the sandbox**, with your permissions, so only add ones you trust. They do not inherit secrets or anything a project's `.env` sets.
+- **Servers are never read from a project**, so a cloned repository cannot start a program. `.mcp.json` files are ignored.
+- **A server that fails to start** is reported and skipped. One that stops later is started again at the next call.
+- **Not supported yet:** browser (OAuth) logins, resources, prompts, images in results, the older HTTP+SSE transport, and tool lists that change while 4Harness runs.
 
 ---
 
@@ -196,9 +244,10 @@ In Zed's `settings.json`:
 
 Put your API key in `~/.config/harness/.env`, because apps often start without your shell's environment.
 
-- **Works:** streamed replies and reasoning, tool calls with diffs, approvals, stopping a turn, resuming threads, and choosing the model and reasoning effort.
+- **Works:** streamed replies and reasoning, tool calls with diffs, approvals, stopping a turn, resuming threads, MCP servers from the client, and choosing the model and reasoning effort.
 - **Approvals** follow [the same rules](#approvals) as the terminal. Edits inside the workspace do not ask, even if the client has a stricter mode. A client's full-access mode may approve requests for you.
-- **Not supported yet:** MCP servers passed by the client (skipped with a warning) and image or audio prompts.
+- **MCP servers** from the client are added to [your own](#mcp-servers). If both have the same name, yours is used.
+- **Not supported yet:** image or audio prompts.
 - Sessions are stored with the project's others, so `4harness sessions verify <id>` covers them. The client chooses the workspace, so `--workspace` has no effect.
 
 ---
@@ -230,6 +279,18 @@ curl -N -X POST "http://127.0.0.1:4800/v1/sessions/$SID/turns/stream" \
 curl -s -H "$AUTH" "http://127.0.0.1:4800/v1/sessions/$SID/verify"
 ```
 
+Turns run in the daemon, not in the request that started them, so a client can leave and come back:
+
+| Request | What it does |
+| :--- | :--- |
+| `POST /v1/sessions/:id/turns/stream` | Starts a turn and streams its events |
+| `POST /v1/sessions/:id/approvals/:approval_id/stream` | Approves or rejects a gated action (`{"approved": true, "approver": "you"}`) and streams the rest of the turn |
+| `GET /v1/sessions/:id/stream` | Follows the running turn, whoever started it. Works with a browser's `EventSource` |
+| `POST /v1/sessions/:id/cancel` | Stops the running turn and its command. The session is free when it answers |
+
+- The first event of `GET .../stream` is `attached`. Its `events_before` is how long the session's stored log was when the turn started; the turn is then replayed from its beginning. With a `Last-Event-ID` header, you get only what you missed, up to a minute after the turn ends. `204 No Content` means nothing is running: read `/v1/sessions/:id/events` for the outcome.
+- `POST .../turns` and `POST .../approvals/:approval_id` wait and answer with the outcome instead. Their turn stops if the client disconnects.
+- For a browser, `POST /v1/login-links` returns the path of a sign-in link that works once, within two minutes. Opening it sets a 12-hour cookie for the session routes; `POST /v1/logout` ends it. Restarting the daemon signs everyone out.
 - A session's `workspace_root` must be inside the daemon's `--workspace`.
 - A session runs one turn at a time. A second one gets `409 Conflict`.
 - A worker cannot register a tool name that is already taken. A worker that registers again under the same `worker_name` replaces its own tools.
@@ -248,13 +309,14 @@ harness/
 │   ├── harness-sandbox/    # macOS Seatbelt sandbox & secret-scrubbed process isolation
 │   ├── harness-tools/      # 6 native Rust tools (embedded ripgrep, fuzzy patcher, bash)
 │   ├── harness-web/        # `web_fetch` & `web_search` with SSRF protection
+│   ├── harness-mcp/        # MCP client for stdio & Streamable HTTP servers
 │   ├── harness-storage/    # SQLite WAL append-only event store & history projector
 │   ├── harness-core/       # Parallel async turn engine & stateless HITL pause/resume
 │   ├── harness-server/     # Axum HTTP/SSE control plane & outbound remote worker queue
 │   └── harness-cli/        # Single-binary CLI, terminal UI, `4harness serve`, and `4harness acp`
 └── docs/
     ├── ARCHITECTURE.md     # Full Laptop + Customer VPC system design
-    └── ROADMAP.md          # Phased roadmap (MCP host, Postgres/NATS, Cedar, K8s gVisor)
+    └── ROADMAP.md          # Phased roadmap (Postgres/NATS, Cedar, K8s gVisor)
 ```
 
 ---

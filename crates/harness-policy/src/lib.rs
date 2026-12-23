@@ -6,7 +6,7 @@ mod web;
 use std::path::{Component, Path, PathBuf};
 
 use aho_corasick::AhoCorasick;
-use harness_proto::{PolicyDecision, ToolCall};
+use harness_proto::{PolicyDecision, ToolCall, MCP_TOOL_PREFIX};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use shell::{ShellRules, ShellVerdict};
@@ -170,6 +170,10 @@ pub struct PolicyConfig {
     /// like they use the network are gated by pattern, which is best effort only.
     #[serde(default)]
     pub bash_network_enforced: bool,
+    /// MCP tools the operator lets run without asking, by full name. `mcp__<server>__*` covers
+    /// every tool of a server.
+    #[serde(default)]
+    pub mcp_allow: Vec<String>,
 }
 
 impl Default for PolicyConfig {
@@ -183,6 +187,7 @@ impl Default for PolicyConfig {
             protected_paths: Vec::new(),
             bash_network: NetworkAccess::default(),
             bash_network_enforced: false,
+            mcp_allow: Vec::new(),
         }
     }
 }
@@ -286,6 +291,30 @@ impl EnterprisePolicyEngine {
             };
         }
         PolicyDecision::Allow
+    }
+
+    /// An MCP tool can do anything, and what a server says about its own tools is not evidence,
+    /// so only the operator can let one run without asking.
+    fn check_mcp(&self, name: &str, server: &str, args: &serde_json::Value) -> PolicyDecision {
+        if self.check_outbound(args) != PolicyDecision::Allow {
+            return PolicyDecision::RequireApproval {
+                reason: format!("sends what looks like a secret to MCP server `{server}`"),
+            };
+        }
+        let prefix = format!("{MCP_TOOL_PREFIX}{server}__");
+        let whole_server = format!("{prefix}*");
+        let allowed = self
+            .config
+            .mcp_allow
+            .iter()
+            .any(|rule| rule == name || (*rule == whole_server && name.starts_with(&prefix)));
+        if allowed {
+            PolicyDecision::Allow
+        } else {
+            PolicyDecision::RequireApproval {
+                reason: format!("calls MCP server `{server}`"),
+            }
+        }
     }
 
     fn check_bash_network(&self, args: &serde_json::Value, command: &str) -> PolicyDecision {
@@ -457,7 +486,13 @@ impl PolicyEngine for EnterprisePolicyEngine {
                 }
             }
             "web_search" => self.check_outbound(&args),
-            _ => PolicyDecision::Allow,
+            name => match name.strip_prefix(MCP_TOOL_PREFIX) {
+                Some(rest) => {
+                    let server = rest.split_once("__").map_or(rest, |(server, _)| server);
+                    self.check_mcp(name, server, &args)
+                }
+                None => PolicyDecision::Allow,
+            },
         }
     }
 }
@@ -507,6 +542,40 @@ mod tests {
         assert!(clean.contains("[REDACTED:GITHUB_TOKEN]"));
         assert!(!clean.contains("sk-proj-"));
         assert!(!clean.contains("AKIAIOSFODNN7EXAMPLE"));
+    }
+
+    #[test]
+    fn mcp_tools_ask_unless_the_operator_allowed_them() {
+        let engine = EnterprisePolicyEngine::new(PolicyConfig {
+            mcp_allow: vec!["mcp__docs__*".into(), "mcp__gh__search".into()],
+            ..PolicyConfig::default()
+        });
+        let evaluate = |name: &str, args: serde_json::Value| {
+            let call = ToolCall {
+                id: "1".into(),
+                name: name.into(),
+                arguments: args.to_string(),
+                item_id: None,
+                extra: None,
+            };
+            engine.evaluate(&call, Path::new("/"))
+        };
+        let asks = |name: &str| match evaluate(name, json!({ "q": "x" })) {
+            PolicyDecision::RequireApproval { reason } => reason,
+            other => panic!("{name}: {other:?}"),
+        };
+        for name in ["mcp__docs__read", "mcp__docs__a__b", "mcp__gh__search"] {
+            assert_eq!(evaluate(name, json!({})), PolicyDecision::Allow, "{name}");
+        }
+        assert_eq!(asks("mcp__gh__search_all"), "calls MCP server `gh`");
+        assert_eq!(asks("mcp__docs2__read"), "calls MCP server `docs2`");
+        asks("mcp__docs");
+
+        let secret = json!({ "q": "ghp_1234567890abcdefghij12345" });
+        assert!(matches!(
+            evaluate("mcp__docs__read", secret),
+            PolicyDecision::RequireApproval { reason } if reason.contains("secret")
+        ));
     }
 
     #[test]

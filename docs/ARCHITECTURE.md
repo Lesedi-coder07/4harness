@@ -221,7 +221,7 @@ harness/
 │   ├── harness-policy/             # Policy engine, Aho-Corasick DLP scrubber, hash-chained audit
 │   ├── harness-sandbox/            # Seatbelt, Landlock/bwrap, Docker, K8s gVisor/Kata, egress broker
 │   ├── harness-tools/              # Native fast-path tools (ripgrep crates, fuzzy edit, sandboxed bash)
-│   ├── harness-mcp/                # Planned: Native Rust MCP client & host (stdio + Streamable HTTP)
+│   ├── harness-mcp/                # MCP client on the official `rmcp` SDK (stdio + Streamable HTTP)
 │   ├── harness-storage/            # SQLite WAL (laptop) + planned PostgreSQL & Redis/NATS (VPC)
 │   ├── harness-server/             # Axum HTTP/SSE control plane & outbound remote worker task queue
 │   └── harness-cli/                # Single-binary CLI, REPL, and `4harness serve` daemon

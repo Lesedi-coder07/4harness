@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 harness-core.workspace = true
+harness-mcp.workspace = true
 harness-policy.workspace = true
 harness-proto.workspace = true
 harness-providers.workspace = true

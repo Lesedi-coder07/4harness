@@ -159,6 +159,10 @@ pub struct ToolDefinition {
     pub source: ToolSource,
 }
 
+/// Starts the name of every tool from an MCP server: `mcp__<server>__<tool>`. Server names never
+/// contain `__`, so the server can be read back from the name.
+pub const MCP_TOOL_PREFIX: &str = "mcp__";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolSource {
@@ -311,6 +315,10 @@ pub enum TurnStreamEvent {
         final_text: String,
         steps: usize,
         usage: TokenUsage,
+    },
+    /// A client stopped the turn. Sent by the daemon.
+    TurnCancelled {
+        session_id: SessionId,
     },
     Error {
         message: String,

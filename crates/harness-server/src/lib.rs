@@ -1,8 +1,12 @@
 //! Headless HTTP + SSE daemon (`4harness serve`) and language-agnostic outbound
 //! remote worker task-queue coordinator.
 //!
-//! Every `/v1` route needs the daemon's bearer token: whoever can call it can run the agent and
-//! approve its actions. There are no CORS headers, so web pages cannot use the API.
+//! Every `/v1` route needs the daemon's bearer token, or for session routes the cookie of a
+//! browser that signed in with it: whoever can call them can run the agent and approve its
+//! actions. There are no CORS headers, so other web pages cannot use the API.
+
+mod live;
+mod login;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -11,18 +15,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::extract::{Path, Request, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use harness_core::{EngineError, HarnessEngine, TurnOutcome};
+use harness_core::{EngineError, HarnessEngine, SessionGuard, TurnOutcome};
 use harness_proto::{
-    ToolCall, ToolDefinition, ToolSource, TurnStreamEvent, WorkerRegistrationRequest,
-    WorkerRegistrationResponse, WorkerTaskAssignment, WorkerTaskCompletion, PROTOCOL_VERSION,
+    ToolCall, ToolDefinition, ToolSource, WorkerRegistrationRequest, WorkerRegistrationResponse,
+    WorkerTaskAssignment, WorkerTaskCompletion, PROTOCOL_VERSION,
 };
 use harness_tools::{RawToolOutput, ToolExecutionContext, ToolHandler};
 use serde::{Deserialize, Serialize};
@@ -32,12 +36,17 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use uuid::Uuid;
 
+use live::{LiveTurn, LiveTurns, StopOnDrop, TurnEnd};
+use login::Logins;
+
 #[derive(Clone)]
 pub struct ServerState {
     pub engine: Arc<HarnessEngine>,
     pub workers: Arc<WorkerCoordinator>,
     /// Sessions work here or in a directory below it.
     pub default_workspace: PathBuf,
+    turns: Arc<LiveTurns>,
+    logins: Arc<Logins>,
 }
 
 #[derive(Default)]
@@ -184,14 +193,33 @@ pub async fn serve(
 
 pub fn build_router(engine: Arc<HarnessEngine>, default_workspace: PathBuf, token: &str) -> Router {
     let default_workspace = std::fs::canonicalize(&default_workspace).unwrap_or(default_workspace);
-    let token: Arc<str> = token.into();
+    let logins = Arc::new(Logins::default());
+    let access = Access {
+        token: token.into(),
+        logins: logins.clone(),
+    };
     let state = ServerState {
         engine,
         workers: Arc::new(WorkerCoordinator::new()),
         default_workspace,
+        turns: Arc::default(),
+        logins,
     };
 
-    Router::new()
+    let token_only = Router::new()
+        .route("/v1/login-links", post(create_login_link))
+        .route("/v1/workers/register", post(register_worker_handler))
+        .route("/v1/workers/:worker_id/tasks", get(stream_worker_tasks))
+        .route(
+            "/v1/workers/tasks/:task_id/complete",
+            post(complete_worker_task),
+        )
+        .layer(middleware::from_fn_with_state(
+            access.clone(),
+            require_token,
+        ));
+
+    let token_or_browser = Router::new()
         .route("/v1/info", get(info_handler))
         .route("/v1/tools", get(list_tools_handler))
         .route(
@@ -213,30 +241,108 @@ pub fn build_router(engine: Arc<HarnessEngine>, default_workspace: PathBuf, toke
             "/v1/sessions/:session_id/approvals/:approval_id",
             post(resolve_approval_handler),
         )
-        .route("/v1/workers/register", post(register_worker_handler))
-        .route("/v1/workers/:worker_id/tasks", get(stream_worker_tasks))
         .route(
-            "/v1/workers/tasks/:task_id/complete",
-            post(complete_worker_task),
+            "/v1/sessions/:session_id/approvals/:approval_id/stream",
+            post(stream_approval_handler),
         )
-        .layer(middleware::from_fn_with_state(token, require_token))
+        .route("/v1/sessions/:session_id/stream", get(attach_handler))
+        .route("/v1/sessions/:session_id/cancel", post(cancel_handler))
+        .route("/v1/logout", post(logout_handler))
+        .layer(middleware::from_fn_with_state(
+            access,
+            require_token_or_browser,
+        ));
+
+    Router::new()
+        .merge(token_only)
+        .merge(token_or_browser)
+        .route("/login", get(login_handler))
         .route("/health", get(health_handler))
         .with_state(state)
 }
 
-async fn require_token(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
-    let presented = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map_or("", |(_, token)| token.trim());
-    if !token.is_empty() && bool::from(presented.as_bytes().ct_eq(token.as_bytes())) {
+#[derive(Clone)]
+struct Access {
+    token: Arc<str>,
+    logins: Arc<Logins>,
+}
+
+impl Access {
+    fn has_token(&self, request: &Request) -> bool {
+        let presented = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map_or("", |(_, token)| token.trim());
+        !self.token.is_empty() && bool::from(presented.as_bytes().ct_eq(self.token.as_bytes()))
+    }
+}
+
+async fn require_token(State(access): State<Access>, request: Request, next: Next) -> Response {
+    if access.has_token(&request) {
         next.run(request).await
     } else {
         ApiError::Unauthorized.into_response()
     }
+}
+
+async fn require_token_or_browser(
+    State(access): State<Access>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if access.has_token(&request) || access.logins.allows(request.method(), request.headers()) {
+        next.run(request).await
+    } else {
+        ApiError::Unauthorized.into_response()
+    }
+}
+
+async fn create_login_link(State(state): State<ServerState>) -> impl IntoResponse {
+    (
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "path": format!("/login?code={}", state.logins.new_link()),
+            "expires_in_secs": login::LINK_TTL.as_secs(),
+        })),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginQuery {
+    #[serde(default)]
+    code: String,
+}
+
+async fn login_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<LoginQuery>,
+    headers: HeaderMap,
+) -> Response {
+    // Set by a TLS proxy. Lying about it can only make the cookie stricter.
+    let https = headers
+        .get("x-forwarded-proto")
+        .is_some_and(|proto| proto == "https");
+    let no_store = (header::CACHE_CONTROL, "no-store".to_string());
+    match state.logins.redeem(&query.code, https) {
+        Some(cookie) => {
+            ([no_store, (header::SET_COOKIE, cookie)], Redirect::to("/")).into_response()
+        }
+        None => (
+            StatusCode::FORBIDDEN,
+            [no_store],
+            "This sign-in link has expired or was already used. Ask for a new one.",
+        )
+            .into_response(),
+    }
+}
+
+async fn logout_handler(State(state): State<ServerState>, headers: HeaderMap) -> impl IntoResponse {
+    let cookie = state.logins.sign_out(&headers);
+    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)])
 }
 
 /// Open to anyone, for load balancers. Details are in `/v1/info`.
@@ -375,6 +481,9 @@ enum TurnHttpResponse {
         approval: harness_proto::ApprovalRequest,
         usage: harness_proto::TokenUsage,
     },
+    Cancelled {
+        session_id: String,
+    },
 }
 
 impl From<TurnOutcome> for TurnHttpResponse {
@@ -408,44 +517,93 @@ impl From<TurnOutcome> for TurnHttpResponse {
     }
 }
 
+/// A turn that was just started, and how it ends.
+type Started = (LiveTurn, oneshot::Receiver<TurnEnd>);
+
+impl ServerState {
+    /// Claims a session, and returns the length of its log.
+    async fn claim(&self, session_id: &str) -> Result<(SessionGuard, u64), ApiError> {
+        let guard = self.engine.claim_session(session_id).await?;
+        let summary = self.engine.get_session(session_id).await?;
+        Ok((guard, summary.event_count))
+    }
+
+    async fn start_turn(&self, session_id: &str, prompt: String) -> Result<Started, ApiError> {
+        let (guard, events_before) = self.claim(session_id).await?;
+        let engine = self.engine.clone();
+        Ok(self
+            .turns
+            .start(session_id, events_before, |tx| async move {
+                engine.run_claimed_turn(guard, &prompt, Some(tx)).await
+            }))
+    }
+
+    async fn start_approval(
+        &self,
+        session_id: String,
+        approval_id: String,
+        req: ResolveApprovalRequest,
+    ) -> Result<Started, ApiError> {
+        let (guard, events_before) = self.claim(&session_id).await?;
+        let pending = self
+            .engine
+            .store()
+            .list_pending_approvals(&session_id)
+            .await
+            .map_err(EngineError::from)?;
+        if !pending.iter().any(|p| p.approval_id == approval_id) {
+            return Err(ApiError::Engine(EngineError::ApprovalNotFound {
+                session_id,
+                approval_id,
+            }));
+        }
+        let engine = self.engine.clone();
+        Ok(self
+            .turns
+            .start(&session_id, events_before, |tx| async move {
+                engine
+                    .resolve_claimed_approval(
+                        guard,
+                        &approval_id,
+                        req.approved,
+                        &req.approver,
+                        req.note,
+                        Some(tx),
+                    )
+                    .await
+            }))
+    }
+}
+
+/// Waits for a turn on behalf of its only client. If the client leaves, the turn stops.
+async fn finish(
+    session_id: String,
+    (turn, end): Started,
+) -> Result<Json<TurnHttpResponse>, ApiError> {
+    let _stop = StopOnDrop(turn);
+    match end.await {
+        Ok(Some(outcome)) => Ok(Json(outcome?.into())),
+        Ok(None) => Ok(Json(TurnHttpResponse::Cancelled { session_id })),
+        Err(_) => Err(ApiError::Internal("the turn ended unexpectedly".into())),
+    }
+}
+
 async fn run_turn_handler(
     State(state): State<ServerState>,
     Path(session_id): Path<String>,
     Json(req): Json<RunTurnRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let outcome = state
-        .engine
-        .run_turn(&session_id, &req.prompt, None)
-        .await?;
-    Ok(Json(TurnHttpResponse::from(outcome)))
+    let started = state.start_turn(&session_id, req.prompt).await?;
+    finish(session_id, started).await
 }
 
 async fn stream_turn_handler(
     State(state): State<ServerState>,
     Path(session_id): Path<String>,
     Json(req): Json<RunTurnRequest>,
-) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let guard = state.engine.claim_session(&session_id).await?;
-    let (tx, rx) = mpsc::unbounded_channel::<TurnStreamEvent>();
-    let engine = state.engine.clone();
-
-    tokio::spawn(async move {
-        if let Err(err) = engine
-            .run_claimed_turn(guard, &req.prompt, Some(tx.clone()))
-            .await
-        {
-            let _ = tx.send(TurnStreamEvent::Error {
-                message: err.to_string(),
-            });
-        }
-    });
-
-    let stream = UnboundedReceiverStream::new(rx).map(|ev| {
-        let json_str = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-        Ok(Event::default().data(json_str))
-    });
-
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+) -> Result<impl IntoResponse, ApiError> {
+    let (turn, _) = state.start_turn(&session_id, req.prompt).await?;
+    Ok(turn.sse())
 }
 
 #[derive(Debug, Deserialize)]
@@ -461,18 +619,53 @@ async fn resolve_approval_handler(
     Path((session_id, approval_id)): Path<(String, String)>,
     Json(req): Json<ResolveApprovalRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let outcome = state
-        .engine
-        .resolve_approval(
-            &session_id,
-            &approval_id,
-            req.approved,
-            &req.approver,
-            req.note,
-            None,
-        )
+    let started = state
+        .start_approval(session_id.clone(), approval_id, req)
         .await?;
-    Ok(Json(TurnHttpResponse::from(outcome)))
+    finish(session_id, started).await
+}
+
+async fn stream_approval_handler(
+    State(state): State<ServerState>,
+    Path((session_id, approval_id)): Path<(String, String)>,
+    Json(req): Json<ResolveApprovalRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (turn, _) = state.start_approval(session_id, approval_id, req).await?;
+    Ok(turn.sse())
+}
+
+/// Follows the session's running turn, whoever started it. `204 No Content` means there is
+/// nothing to follow, which also stops a browser's `EventSource` from reconnecting.
+async fn attach_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    state.engine.get_session(&session_id).await?;
+    let last_event_id = headers.get("last-event-id").and_then(|id| id.to_str().ok());
+    let stream = state
+        .turns
+        .get(&session_id)
+        .and_then(|turn| turn.resume(last_event_id));
+    Ok(match stream {
+        Some(sse) => sse.into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
+}
+
+/// Stops the running turn. Once this answers, the session is free for the next one.
+async fn cancel_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    state.engine.get_session(&session_id).await?;
+    let cancelled = match state.turns.get(&session_id) {
+        Some(turn) if !turn.is_over() => turn.stop_and_wait().await,
+        _ => false,
+    };
+    Ok(Json(
+        json!({ "session_id": session_id, "cancelled": cancelled }),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -579,6 +772,7 @@ enum ApiError {
     Conflict(String),
     NotFound(String),
     BadRequest(String),
+    Internal(String),
 }
 
 impl From<EngineError> for ApiError {
@@ -612,6 +806,7 @@ impl IntoResponse for ApiError {
             ApiError::Engine(other) => (StatusCode::BAD_GATEWAY, other.to_string()),
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
         };
         (status, Json(json!({ "error": msg }))).into_response()
     }
@@ -641,13 +836,37 @@ mod tests {
 
     /// Starts a daemon whose model answers "done" `turns` times.
     async fn start(workspace: &std::path::Path, turns: usize) -> (String, Arc<HarnessEngine>) {
-        let done = ProviderResponse {
+        start_scripted(workspace, vec![done(); turns]).await
+    }
+
+    fn done() -> ProviderResponse {
+        ProviderResponse {
             content: Some("done".into()),
             ..Default::default()
-        };
+        }
+    }
+
+    /// A model reply that asks to run `command`, which needs approval.
+    fn bash(command: &str) -> ProviderResponse {
+        ProviderResponse {
+            tool_calls: vec![ToolCall {
+                id: "call_bash".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": command }).to_string(),
+                item_id: None,
+                extra: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    async fn start_scripted(
+        workspace: &std::path::Path,
+        script: Vec<ProviderResponse>,
+    ) -> (String, Arc<HarnessEngine>) {
         let engine = Arc::new(HarnessEngine::new(
             Arc::new(SqliteEventStore::in_memory().unwrap()),
-            Arc::new(ScriptedMockProvider::new("gpt-4.1", vec![done; turns])),
+            Arc::new(ScriptedMockProvider::new("gpt-4.1", script)),
             Arc::new(EnterprisePolicyEngine::default()),
             Arc::new(SecretRedactor::new()),
             ToolRegistry::with_builtin_defaults(),
@@ -674,6 +893,11 @@ mod tests {
                 (reqwest::Method::POST, "/v1/sessions/s/turns"),
                 (reqwest::Method::POST, "/v1/sessions/s/turns/stream"),
                 (reqwest::Method::POST, "/v1/sessions/s/approvals/a"),
+                (reqwest::Method::POST, "/v1/sessions/s/approvals/a/stream"),
+                (reqwest::Method::GET, "/v1/sessions/s/stream"),
+                (reqwest::Method::POST, "/v1/sessions/s/cancel"),
+                (reqwest::Method::POST, "/v1/login-links"),
+                (reqwest::Method::POST, "/v1/logout"),
                 (reqwest::Method::POST, "/v1/workers/register"),
                 (reqwest::Method::GET, "/v1/workers/w/tasks"),
                 (reqwest::Method::POST, "/v1/workers/tasks/t/complete"),
@@ -737,6 +961,237 @@ mod tests {
         assert_eq!(send("turns/stream").await.unwrap().status(), 409);
         drop(guard);
         assert_eq!(send("turns").await.unwrap().status(), 200);
+    }
+
+    /// Runs a turn up to its approval gate and returns the session's URL and the approval's ID.
+    async fn paused(base: &str) -> (String, String) {
+        let post = |url: String, body: serde_json::Value| async move {
+            let response = client().post(url).json(&body).send().await.unwrap();
+            response.json::<serde_json::Value>().await.unwrap()
+        };
+        let created = post(format!("{base}/v1/sessions"), json!({})).await;
+        let session = format!(
+            "{base}/v1/sessions/{}",
+            created["session_id"].as_str().unwrap()
+        );
+        let turn = post(format!("{session}/turns"), json!({ "prompt": "go" })).await;
+        assert_eq!(turn["status"], "awaiting_approval");
+        let approval = turn["approval"]["approval_id"].as_str().unwrap();
+        (session, approval.to_string())
+    }
+
+    fn approve(session: &str, approval: &str) -> reqwest::RequestBuilder {
+        client()
+            .post(format!("{session}/approvals/{approval}/stream"))
+            .json(&json!({ "approved": true, "approver": "me" }))
+    }
+
+    /// Reads SSE text until it contains `end`, or to the end of the stream.
+    async fn read_until(response: &mut reqwest::Response, end: &str) -> String {
+        let mut text = String::new();
+        let read = async {
+            while !text.contains(end) {
+                match response.chunk().await.unwrap() {
+                    Some(chunk) => text.push_str(&String::from_utf8_lossy(&chunk)),
+                    None => break,
+                }
+            }
+        };
+        let done = tokio::time::timeout(Duration::from_secs(10), read).await;
+        assert!(done.is_ok(), "timed out waiting for `{end}`");
+        text
+    }
+
+    const NEVER: &str = "\0";
+
+    #[tokio::test]
+    async fn an_approved_turn_streams_its_events() {
+        let ws = tempfile::tempdir().unwrap();
+        let (base, _) = start_scripted(ws.path(), vec![bash("touch made"), done()]).await;
+        let (session, approval) = paused(&base).await;
+        assert_eq!(
+            approve(&session, "nope").send().await.unwrap().status(),
+            404
+        );
+
+        let mut stream = approve(&session, &approval).send().await.unwrap();
+        assert_eq!(stream.status(), 200);
+        let text = read_until(&mut stream, NEVER).await;
+        let at = |event: &str| {
+            text.find(event)
+                .unwrap_or_else(|| panic!("{event}: {text}"))
+        };
+        assert!(at("tool_execution_started") < at("tool_execution_completed"));
+        assert!(at("tool_execution_completed") < at("turn_completed"));
+        assert!(ws.path().join("made").exists());
+        // An approval is spent once.
+        let again = approve(&session, &approval).send().await.unwrap();
+        assert_eq!(again.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn a_turn_can_be_rejoined_and_stopped() {
+        let ws = tempfile::tempdir().unwrap();
+        let script = vec![bash("sleep 30 && touch late"), done()];
+        let (base, engine) = start_scripted(ws.path(), script).await;
+        let (session, approval) = paused(&base).await;
+        let attach = || client().get(format!("{session}/stream"));
+        let cancel = || client().post(format!("{session}/cancel")).send();
+        // Paused at a gate, nothing is running.
+        assert_eq!(attach().send().await.unwrap().status(), 204);
+        let idle: serde_json::Value = cancel().await.unwrap().json().await.unwrap();
+        assert_eq!(idle["cancelled"], false);
+
+        // The page that approved goes away, and the turn keeps going.
+        let mut first = approve(&session, &approval).send().await.unwrap();
+        let text = read_until(&mut first, "tool_execution_started").await;
+        let id = text.lines().find_map(|l| l.strip_prefix("id:")).unwrap();
+        let id = id.trim().to_string();
+        drop(first);
+
+        let mut second = attach().send().await.unwrap();
+        let text = read_until(&mut second, "tool_execution_started").await;
+        assert!(text.contains("event: attached"), "{text}");
+        assert!(text.contains("events_before"), "{text}");
+
+        let started = std::time::Instant::now();
+        let stopped: serde_json::Value = cancel().await.unwrap().json().await.unwrap();
+        assert_eq!(stopped["cancelled"], true);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(read_until(&mut second, NEVER)
+            .await
+            .contains("turn_cancelled"));
+
+        // A client that lost its connection gets only what it missed, then nothing.
+        let mut late = attach().header("last-event-id", &id).send().await.unwrap();
+        let text = read_until(&mut late, NEVER).await;
+        assert!(text.contains("turn_cancelled"), "{text}");
+        assert!(!text.contains("tool_execution_started"), "{text}");
+        let last = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("id:"))
+            .next_back();
+        let caught_up = attach().header("last-event-id", last.unwrap().trim());
+        assert_eq!(caught_up.send().await.unwrap().status(), 204);
+        assert_eq!(attach().send().await.unwrap().status(), 204);
+
+        // The session is free at once, and its log is intact.
+        let next = client()
+            .post(format!("{session}/turns"))
+            .json(&json!({ "prompt": "hi" }));
+        let next: serde_json::Value = next.send().await.unwrap().json().await.unwrap();
+        assert_eq!(next["status"], "completed");
+        let session_id = session.rsplit('/').next().unwrap();
+        engine
+            .store()
+            .verify_session_chain(session_id)
+            .await
+            .unwrap();
+        assert!(!ws.path().join("late").exists());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_client_hears_of_a_stop_and_stops_the_turn_by_leaving() {
+        let ws = tempfile::tempdir().unwrap();
+        // Read-only, so it runs without a gate.
+        let script = vec![bash("sleep 30"), bash("sleep 30")];
+        let (base, engine) = start_scripted(ws.path(), script).await;
+        let id = engine.create_session(ws.path(), None, None).await.unwrap();
+        let session = format!("{base}/v1/sessions/{id}");
+        let wait_for_turn = || {
+            let request = client()
+                .post(format!("{session}/turns"))
+                .json(&json!({ "prompt": "go" }));
+            tokio::spawn(async move { request.send().await.unwrap().json().await.unwrap() })
+        };
+        let running = || async {
+            let attach = async {
+                loop {
+                    let url = format!("{session}/stream");
+                    let mut stream = client().get(url).send().await.unwrap();
+                    if stream.status() == 200 {
+                        read_until(&mut stream, "tool_execution_started").await;
+                        break stream;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let attached = tokio::time::timeout(Duration::from_secs(10), attach).await;
+            attached.expect("the turn did not start")
+        };
+
+        let waiting = wait_for_turn();
+        running().await;
+        let cancel = client().post(format!("{session}/cancel")).send();
+        assert_eq!(cancel.await.unwrap().status(), 200);
+        let answer: serde_json::Value = waiting.await.unwrap();
+        assert_eq!(answer["status"], "cancelled");
+
+        let waiting: tokio::task::JoinHandle<serde_json::Value> = wait_for_turn();
+        let mut watcher = running().await;
+        waiting.abort();
+        let rest = read_until(&mut watcher, NEVER).await;
+        assert!(rest.contains("turn_cancelled"), "{rest}");
+    }
+
+    #[tokio::test]
+    async fn a_login_link_signs_in_one_browser_on_the_daemons_own_pages() {
+        let ws = tempfile::tempdir().unwrap();
+        let (base, _) = start(ws.path(), 0).await;
+        let browser = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let link = client().post(format!("{base}/v1/login-links"));
+        let link: serde_json::Value = link.send().await.unwrap().json().await.unwrap();
+        let link = format!("{base}{}", link["path"].as_str().unwrap());
+
+        let wrong = browser.get(format!("{base}/login?code=wrong")).send().await;
+        assert_eq!(wrong.unwrap().status(), 403);
+        let login = browser.get(&link).send().await.unwrap();
+        assert_eq!(login.status(), 303);
+        assert_eq!(login.headers()["location"], "/");
+        let cookie = login.headers()["set-cookie"].to_str().unwrap().to_string();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        assert!(!cookie.contains(TOKEN));
+        let again = browser.get(&link).send().await.unwrap();
+        assert_eq!(again.status(), 403);
+        assert!(!again.headers().contains_key("set-cookie"));
+
+        let cookie = cookie.split(';').next().unwrap().to_string();
+        let send = |method: &str, path: &str, headers: &[(&'static str, &str)]| {
+            let method = method.parse::<reqwest::Method>().unwrap();
+            let mut request = browser
+                .request(method, format!("{base}{path}"))
+                .header("cookie", format!("other=1; {cookie}"))
+                .json(&json!({}));
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            async move { request.send().await.unwrap().status().as_u16() }
+        };
+        let own = [("sec-fetch-site", "same-origin")];
+        // A page from another port on this machine: the browser sends it the cookie anyway.
+        let neighbour = [("sec-fetch-site", "same-site")];
+        assert_eq!(send("GET", "/v1/sessions", &own).await, 200);
+        assert_eq!(send("POST", "/v1/sessions", &own).await, 201);
+        assert_eq!(send("GET", "/v1/sessions", &neighbour).await, 401);
+        assert_eq!(send("POST", "/v1/sessions", &neighbour).await, 401);
+        // Browsers that do not say where a request came from.
+        assert_eq!(send("GET", "/v1/sessions", &[]).await, 200);
+        assert_eq!(send("POST", "/v1/sessions", &[]).await, 401);
+        assert_eq!(
+            send("POST", "/v1/sessions", &[("origin", &base)]).await,
+            201
+        );
+        let other = [("origin", "http://127.0.0.1:1")];
+        assert_eq!(send("POST", "/v1/sessions", &other).await, 401);
+        // A browser cannot sign in others or pose as a worker.
+        assert_eq!(send("POST", "/v1/login-links", &own).await, 401);
+        assert_eq!(send("POST", "/v1/workers/register", &own).await, 401);
+
+        assert_eq!(send("POST", "/v1/logout", &own).await, 204);
+        assert_eq!(send("GET", "/v1/sessions", &own).await, 401);
     }
 
     #[tokio::test]

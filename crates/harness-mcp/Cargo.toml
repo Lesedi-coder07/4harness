@@ -1,0 +1,31 @@
+[package]
+name = "harness-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Model Context Protocol (MCP) client that offers the tools of stdio and Streamable HTTP servers to 4Harness."
+
+[dependencies]
+harness-proto.workspace = true
+harness-providers.workspace = true
+harness-sandbox.workspace = true
+harness-tools.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+# The version `rmcp` is built on. Other crates still use 0.12.
+reqwest = { version = "0.13", default-features = false }
+rmcp.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# Also `rmcp`'s version; its HTTP client trait uses this crate's types.
+sse-stream = "0.2.4"
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+harness-policy.workspace = true
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
+tempfile.workspace = true

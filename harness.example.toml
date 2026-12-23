@@ -1,4 +1,4 @@
-# 4Harness model endpoints.
+# 4Harness model endpoints and MCP servers.
 #
 # Copy the parts you need to ~/.config/harness/config.toml, then check them with:
 #   4harness --endpoint <name> doctor
@@ -67,3 +67,31 @@ auth = { type = "command", command = ["gcloud", "auth", "application-default", "
 # base_url = "https://ai-gateway.corp.example/v1"
 # model = "default"
 # auth = { type = "command", command = ["cat", "/var/run/secrets/llm/token"] }
+
+# --- MCP servers ------------------------------------------------------------
+#
+# Check these with: 4harness mcp
+
+# A server that 4Harness starts and talks to over stdin and stdout. It runs outside the
+# sandbox, so only add servers you trust.
+[mcp_servers.files]
+command = "npx"
+# {workspace} is the directory 4Harness works in. It also works in `cwd`.
+args = ["-y", "@modelcontextprotocol/server-filesystem", "{workspace}"]
+# Tools that run without asking, by the server's own names. ["*"] allows all of them.
+allow_tools = ["read_text_file", "list_directory"]
+# Servers do not inherit secrets. Name the variables they need.
+# env_vars = ["EXAMPLE_API_KEY"]
+# env = { LOG_LEVEL = "error" }
+# Where it runs. Default: this file's directory.
+# cwd = "{workspace}"
+
+# A remote server (Streamable HTTP). `auth` takes the same values as for endpoints.
+[mcp_servers.github]
+url = "https://api.githubcopilot.com/mcp/"
+auth = { type = "bearer_env", env = "GITHUB_PAT" }
+# Offer only these tools. Every tool's description is sent to the model with each request.
+tools = ["search_code", "issue_read", "list_issues"]
+# headers = { X-Example = "value" }
+# startup_timeout_secs = 30
+# tool_timeout_secs = 120

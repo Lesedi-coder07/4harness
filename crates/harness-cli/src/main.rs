@@ -2,6 +2,7 @@
 
 mod acp;
 mod endpoint;
+mod mcp;
 mod state;
 mod tui;
 mod web;
@@ -10,6 +11,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -24,6 +26,7 @@ use harness_storage::{EventStore, SqliteEventStore};
 use tokio::sync::mpsc;
 
 use endpoint::{Credentials, Endpoint, EndpointArgs};
+use mcp::McpSettings;
 
 const CYAN: &str = "\x1b[36m";
 const GREEN: &str = "\x1b[32m";
@@ -102,6 +105,10 @@ struct Cli {
     #[command(flatten)]
     web: web::WebArgs,
 
+    /// Whether to use MCP servers, from `config.toml` or an ACP client.
+    #[arg(long, env = "HARNESS_MCP", value_enum, default_value_t = web::Switch::On, global = true)]
+    mcp: web::Switch,
+
     /// Automatically approve every human-in-the-loop prompt (for throwaway CI environments).
     #[arg(short = 'y', long, global = true)]
     yes: bool,
@@ -161,6 +168,9 @@ enum Commands {
         json: bool,
     },
 
+    /// Connect to the MCP servers in `config.toml` and list their tools.
+    Mcp,
+
     /// Check API credentials, OS sandbox support, and SQLite WAL health.
     Doctor,
 }
@@ -175,8 +185,17 @@ enum SessionCommands {
     Verify { session_id: String },
 }
 
+/// How long MCP servers get to exit when the program ends.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let result = run().await;
+    harness_sandbox::stop_running_commands(EXIT_GRACE).await;
+    result
+}
+
+async fn run() -> Result<()> {
     let project_env = load_env_files();
     tokio::spawn(async {
         let signal = harness_sandbox::termination_signal().await;
@@ -186,6 +205,12 @@ async fn main() -> Result<()> {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     let endpoint = || resolve_endpoint(&cli, &matches, &project_env);
+    let mcp = || {
+        let enabled = cli.mcp == web::Switch::On;
+        let config_dir = global_config_dir();
+        cli.endpoint
+            .mcp_settings(enabled, config_dir.as_deref(), &project_env)
+    };
     let use_tui = !cli.plain
         && io::stdin().is_terminal()
         && io::stdout().is_terminal()
@@ -196,7 +221,7 @@ async fn main() -> Result<()> {
     // Log lines would corrupt the TUI's repainted region, so it runs without a subscriber.
     if !use_tui {
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,rmcp=off"));
         let logs = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_target(false);
@@ -210,15 +235,15 @@ async fn main() -> Result<()> {
 
     // Each ACP session names its own workspace, which decides the database too.
     if matches!(cli.command, Some(Commands::Acp)) {
-        let endpoint = endpoint()?;
-        return run_acp(cli, endpoint).await;
+        let (endpoint, mcp) = (endpoint()?, mcp()?);
+        return run_acp(cli, endpoint, mcp).await;
     }
 
     let workspace = resolve_workspace(cli.workspace.as_deref())?;
     let db_path = match (&cli.db, &cli.command) {
         (Some(path), _) => path.clone(),
         // Needs no database, so it must not fail for want of one.
-        (None, Some(Commands::Tools { .. })) => PathBuf::new(),
+        (None, Some(Commands::Tools { .. } | Commands::Mcp)) => PathBuf::new(),
         (None, _) => state::default_db_path(global_config_dir().as_deref(), &workspace)?,
     };
 
@@ -227,7 +252,7 @@ async fn main() -> Result<()> {
             Some(Commands::Chat { session }) => session.clone(),
             _ => None,
         };
-        return run_tui(&cli, endpoint()?, workspace, db_path, session).await;
+        return run_tui(&cli, endpoint()?, &mcp()?, workspace, db_path, session).await;
     }
 
     match (&cli.command, &cli.prompt) {
@@ -243,16 +268,17 @@ async fn main() -> Result<()> {
                     println!("  {CYAN}{:<14}{RESET} {}", d.name, d.description);
                 }
             }
-            return Ok(());
+            Ok(())
         }
         (Some(Commands::Doctor), _) => {
-            run_doctor(&cli, &endpoint()?, &workspace, &db_path).await?;
-            return Ok(());
+            run_doctor(&cli, &endpoint()?, &mcp()?, &workspace, &db_path).await?;
+            Ok(())
         }
+        (Some(Commands::Mcp), _) => return list_mcp_tools(&mcp()?, &workspace).await,
         (Some(Commands::Sessions { action }), _) => {
             let store = SqliteEventStore::open(&db_path)?;
             run_session_command(&store, action).await?;
-            return Ok(());
+            Ok(())
         }
         (Some(Commands::Serve { bind }), _) => {
             let endpoint = endpoint()?;
@@ -260,7 +286,8 @@ async fn main() -> Result<()> {
                 global_config_dir().as_deref(),
                 std::env::var(state::TOKEN_ENV).ok(),
             )?;
-            let (engine, _) = build_live_engine(&cli, &endpoint, &db_path)?;
+            let (engine, _) =
+                build_live_engine(&cli, &endpoint, &mcp()?, &workspace, &db_path).await?;
             let listener = tokio::net::TcpListener::bind(bind).await?;
             println!(
                 "{BOLD}{GREEN}⚡ 4Harness daemon listening on http://{bind}{RESET}\n  \
@@ -276,11 +303,12 @@ async fn main() -> Result<()> {
                 db_path.display()
             );
             harness_server::serve(listener, engine, workspace, &token).await?;
-            return Ok(());
+            Ok(())
         }
         (Some(Commands::Run { prompt, session }), _) => {
             let endpoint = endpoint()?;
-            let (engine, _) = build_live_engine(&cli, &endpoint, &db_path)?;
+            let (engine, _) =
+                build_live_engine(&cli, &endpoint, &mcp()?, &workspace, &db_path).await?;
             let session_id = match session {
                 Some(id) => id.clone(),
                 None => {
@@ -290,11 +318,12 @@ async fn main() -> Result<()> {
                 }
             };
             execute_interactive_turn(&engine, &session_id, prompt, cli.yes).await?;
-            return Ok(());
+            Ok(())
         }
         (Some(Commands::Chat { session }), _) => {
             let endpoint = endpoint()?;
-            let (engine, provider) = build_live_engine(&cli, &endpoint, &db_path)?;
+            let (engine, provider) =
+                build_live_engine(&cli, &endpoint, &mcp()?, &workspace, &db_path).await?;
             let session_id = match session {
                 Some(id) => id.clone(),
                 None => {
@@ -304,25 +333,27 @@ async fn main() -> Result<()> {
                 }
             };
             run_repl(&cli, &endpoint, &engine, &provider, &db_path, &session_id).await?;
-            return Ok(());
+            Ok(())
         }
         (None, Some(direct_prompt)) => {
             let endpoint = endpoint()?;
-            let (engine, _) = build_live_engine(&cli, &endpoint, &db_path)?;
+            let (engine, _) =
+                build_live_engine(&cli, &endpoint, &mcp()?, &workspace, &db_path).await?;
             let session_id = engine
                 .create_session(&workspace, Some(&endpoint.model), None)
                 .await?;
             execute_interactive_turn(&engine, &session_id, direct_prompt, cli.yes).await?;
-            return Ok(());
+            Ok(())
         }
         (None, None) => {
             let endpoint = endpoint()?;
-            let (engine, provider) = build_live_engine(&cli, &endpoint, &db_path)?;
+            let (engine, provider) =
+                build_live_engine(&cli, &endpoint, &mcp()?, &workspace, &db_path).await?;
             let session_id = engine
                 .create_session(&workspace, Some(&endpoint.model), None)
                 .await?;
             run_repl(&cli, &endpoint, &engine, &provider, &db_path, &session_id).await?;
-            return Ok(());
+            Ok(())
         }
     }
 }
@@ -380,12 +411,77 @@ fn resolve_endpoint(cli: &Cli, matches: &ArgMatches, project_env: &[String]) -> 
         .resolve(matches, config_dir.as_deref(), project_env)
 }
 
+/// Prints problems with MCP servers until all of them are ready or have failed.
+async fn attach_mcp(engine: &Arc<HarnessEngine>, mcp: &McpSettings, workspace: &Path) {
+    let mut problems = mcp::attach(engine, mcp.plan(workspace)).await;
+    while let Some(problem) = problems.recv().await {
+        eprintln!("{YELLOW}! {problem}{RESET}");
+    }
+}
+
+async fn list_mcp_tools(mcp: &McpSettings, workspace: &Path) -> Result<()> {
+    if mcp.servers.is_empty() {
+        println!(
+            "No MCP servers. Add [mcp_servers.<name>] tables to ~/.config/harness/config.toml."
+        );
+        return Ok(());
+    }
+    let allowed = mcp.allowed_tools();
+    let mut failed = 0;
+    for (server, tools) in mcp::connect_all(mcp.plan(workspace)).await {
+        match tools {
+            Ok(tools) => {
+                println!(
+                    "{GREEN}✓{RESET} {BOLD}{server}{RESET} ({} tools)",
+                    tools.len()
+                );
+                let whole_server = format!("{}*", harness_mcp::full_tool_name(&server, ""));
+                for tool in tools {
+                    let def = tool.definition();
+                    let free = allowed.contains(&whole_server) || allowed.contains(&def.name);
+                    let gate = if free { "allowed" } else { "asks" };
+                    println!(
+                        "    {CYAN}{}{RESET} {DIM}[{gate}]{RESET} {}",
+                        def.name,
+                        first_line(&def.description)
+                    );
+                }
+            }
+            Err(err) => {
+                failed += 1;
+                println!("{RED}✗{RESET} {BOLD}{server}{RESET} {err}");
+            }
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} of {} MCP servers unavailable", mcp.servers.len());
+    }
+    Ok(())
+}
+
+/// The first line of a tool's description. Those of MCP tools can be pages long.
+fn first_line(description: &str) -> String {
+    let line = description.lines().next().unwrap_or_default();
+    if line.chars().count() > 160 {
+        line.chars().take(160).chain(['…']).collect()
+    } else {
+        line.to_string()
+    }
+}
+
 type LiveEngine = (Arc<HarnessEngine>, Arc<ComposedHttpProvider>);
 
-fn build_live_engine(cli: &Cli, endpoint: &Endpoint, db_path: &Path) -> Result<LiveEngine> {
+async fn build_live_engine(
+    cli: &Cli,
+    endpoint: &Endpoint,
+    mcp: &McpSettings,
+    workspace: &Path,
+    db_path: &Path,
+) -> Result<LiveEngine> {
     endpoint.require_key()?;
     let provider = Arc::new(endpoint.provider()?);
-    let engine = assemble_engine(cli, endpoint, db_path, provider.clone())?;
+    let engine = assemble_engine(cli, endpoint, mcp, db_path, provider.clone())?;
+    attach_mcp(&engine, mcp, workspace).await;
     Ok((engine, provider))
 }
 
@@ -401,6 +497,7 @@ fn bash_network(cli: &Cli) -> NetworkAccess {
 fn assemble_engine(
     cli: &Cli,
     endpoint: &Endpoint,
+    mcp: &McpSettings,
     db_path: &Path,
     provider: Arc<dyn ModelProvider>,
 ) -> Result<Arc<HarnessEngine>> {
@@ -416,6 +513,7 @@ fn assemble_engine(
         bash_allow: cli.web.bash_allow.clone(),
         secret_files_enforced: sandbox.enforces_secret_files(),
         protected_paths,
+        mcp_allow: mcp.allowed_tools(),
         ..PolicyConfig::default()
     })
     .with_web_policy(web_policy);
@@ -438,16 +536,23 @@ fn assemble_engine(
     )))
 }
 
-async fn run_acp(cli: Cli, endpoint: Endpoint) -> Result<()> {
+async fn run_acp(cli: Cli, endpoint: Endpoint, mcp: McpSettings) -> Result<()> {
     let auto_approve = cli.yes;
     let session_endpoint = endpoint.clone();
+    let session_mcp = mcp.clone();
     let open = move |cwd: &Path| -> Result<acp::Backend> {
         let db_path = match &cli.db {
             Some(path) => path.clone(),
             None => state::default_db_path(global_config_dir().as_deref(), cwd)?,
         };
         let provider = Arc::new(session_endpoint.provider()?);
-        let engine = assemble_engine(&cli, &session_endpoint, &db_path, provider.clone())?;
+        let engine = assemble_engine(
+            &cli,
+            &session_endpoint,
+            &session_mcp,
+            &db_path,
+            provider.clone(),
+        )?;
         Ok(acp::Backend {
             engine,
             provider: Some(provider),
@@ -456,6 +561,7 @@ async fn run_acp(cli: Cli, endpoint: Endpoint) -> Result<()> {
     let options = acp::AcpOptions {
         endpoint,
         open: Box::new(open),
+        mcp,
         auto_approve,
     };
     let input = tokio::io::BufReader::new(tokio::io::stdin());
@@ -467,12 +573,16 @@ async fn run_acp(cli: Cli, endpoint: Endpoint) -> Result<()> {
 async fn run_tui(
     cli: &Cli,
     endpoint: Endpoint,
+    mcp: &McpSettings,
     workspace: PathBuf,
     db_path: PathBuf,
     session: Option<String>,
 ) -> Result<()> {
     let provider = Arc::new(endpoint.provider()?);
-    let engine = assemble_engine(cli, &endpoint, &db_path, provider.clone())?;
+    let engine = assemble_engine(cli, &endpoint, mcp, &db_path, provider.clone())?;
+    let servers = mcp.plan(&workspace);
+    let mcp_servers = servers.iter().map(|(name, _)| name.clone()).collect();
+    let mcp_problems = mcp::attach(&engine, servers).await;
     let resumed = session.is_some();
     let session_id = match session {
         Some(id) => id,
@@ -491,6 +601,8 @@ async fn run_tui(
         workspace,
         db_path,
         auto_approve: cli.yes,
+        mcp_servers,
+        mcp_problems,
     })
     .await
 }
@@ -730,7 +842,7 @@ async fn run_repl(
                         ToolSource::RemoteWorker { .. } => "worker",
                         ToolSource::Mcp { .. } => "mcp",
                     };
-                    println!("  {CYAN}{:<16}{RESET} {DIM}[{badge}]{RESET} {}", t.name, t.description);
+                    println!("  {CYAN}{:<16}{RESET} {DIM}[{badge}]{RESET} {}", t.name, first_line(&t.description));
                 }
             }
             "/verify" => match engine.store().verify_session_chain(session_id).await {
@@ -838,6 +950,7 @@ async fn run_session_command(store: &SqliteEventStore, cmd: &SessionCommands) ->
 async fn run_doctor(
     cli: &Cli,
     endpoint: &Endpoint,
+    mcp: &McpSettings,
     workspace: &Path,
     db_path: &Path,
 ) -> Result<()> {
@@ -901,6 +1014,15 @@ async fn run_doctor(
     let _store = SqliteEventStore::open(db_path)?;
     println!("  {GREEN}✓{RESET} SQLite WAL DB:   {}", db_path.display());
     println!("  {GREEN}✓{RESET} Workspace Root:  {}", workspace.display());
+    for (server, tools) in mcp::connect_all(mcp.plan(workspace)).await {
+        match tools {
+            Ok(tools) => println!(
+                "  {GREEN}✓{RESET} MCP server:      {server} ({} tools)",
+                tools.len()
+            ),
+            Err(err) => println!("  {RED}✗{RESET} MCP server:      {server}: {err}"),
+        }
+    }
     Ok(())
 }
 
@@ -984,6 +1106,7 @@ mod tests {
         for key in [
             "HARNESS_WEB",
             "HARNESS_WEB_ALLOW",
+            "HARNESS_MCP",
             "HARNESS_BASH_NETWORK",
             "HARNESS_BASH_ALLOW",
             "HARNESS_DB_PATH",

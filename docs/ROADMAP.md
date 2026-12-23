@@ -40,8 +40,9 @@ This roadmap sequences construction so you ship a **blazing-fast single-binary C
 ## Phase 2: TypeScript SDK (`@harness/sdk`) & Native MCP Host (Weeks 7–9)
 **Goal:** Unlock the full TypeScript/npm ecosystem and internal customer extensibility without sacrificing the Rust core.
 
-* [ ] **Native Rust MCP Host (`harness-mcp`):**
-  * Implement MCP `stdio` and `Streamable HTTP` transports, tool discovery, dynamic schema namespacing, and timeout/circuit-breaking.
+* [x] **Native Rust MCP Host (`harness-mcp`):**
+  * MCP `stdio` and `Streamable HTTP` transports, tool discovery, tool namespacing, timeouts, reconnecting, and approval gates.
+  * [ ] OAuth 2.1 logins, resources and prompts, and live tool list changes.
 * [ ] **`@harness/sdk` (TypeScript):**
   * Author `defineTool` (with `Zod` -> JSON Schema compilation), `defineHook` (`beforeToolCall`, `afterTurn`, `transformContext`), and `defineWorkflow` (deterministic multi-step agent orchestration in TS).
   * Build the **Outbound Worker Transport** (HTTP/2 / WebSocket task-queue multiplexing + local Unix socket auto-spawner for `.harness/*.ts` files on dev laptops).

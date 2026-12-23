@@ -132,6 +132,7 @@ impl WebArgs {
 pub fn operator_only(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     key.starts_with("HARNESS_WEB")
+        || key == "HARNESS_MCP"
         || matches!(
             key.as_str(),
             "OPENAI_BASE_URL"

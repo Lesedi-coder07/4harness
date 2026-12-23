@@ -14,6 +14,7 @@ use harness_core::{EngineError, HarnessEngine, TurnOutcome};
 use harness_policy::CAN_RUN_ANYTHING;
 use harness_proto::{
     ApprovalRequest, ReasoningEffort, SessionEvent, ToolCall, ToolResult, TurnStreamEvent,
+    MCP_TOOL_PREFIX,
 };
 use harness_providers::ComposedHttpProvider;
 use harness_storage::StorageError;
@@ -24,6 +25,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Notify, OnceCell};
 
 use crate::endpoint::Endpoint;
+use crate::mcp::{self, McpSettings};
 use crate::tui::grant_key;
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -56,6 +58,7 @@ pub struct AcpOptions {
     pub endpoint: Endpoint,
     /// Opens the engine and session database for a working directory.
     pub open: Box<OpenBackend>,
+    pub mcp: McpSettings,
     pub auto_approve: bool,
 }
 
@@ -232,6 +235,8 @@ fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
 struct SetupParams {
     session_id: Option<String>,
     cwd: PathBuf,
+    #[serde(default)]
+    mcp_servers: Value,
 }
 
 #[derive(Deserialize)]
@@ -308,13 +313,12 @@ impl Server {
                 let server = self.clone();
                 let method = method.to_string();
                 tokio::spawn(async move {
-                    let mcp_servers = params["mcpServers"].as_array().map_or(0, Vec::len);
                     match server.set_up(&method, params).await {
-                        Ok((session_id, result)) => {
+                        Ok((session_id, result, mut mcp_problems)) => {
                             // A new session's ID means nothing to the client before this.
                             server.peer.respond(id, Ok(result));
-                            if mcp_servers > 0 {
-                                server.warn_about_mcp(&session_id, mcp_servers);
+                            while let Some(problem) = mcp_problems.recv().await {
+                                server.warn_about_mcp(&session_id, &problem);
                             }
                         }
                         Err(err) => server.peer.respond(id, Err(err)),
@@ -352,7 +356,7 @@ impl Server {
             "agentCapabilities": {
                 "loadSession": true,
                 "promptCapabilities": { "image": false, "audio": false, "embeddedContext": true },
-                "mcpCapabilities": { "http": false, "sse": false },
+                "mcpCapabilities": { "http": true, "sse": false },
                 "sessionCapabilities": { "resume": {}, "close": {} },
             },
             "agentInfo": {
@@ -371,9 +375,13 @@ impl Server {
             .ok_or_else(|| RpcError::unknown_session(session_id))
     }
 
-    /// `session/new`, `session/load`, and `session/resume`. Returns the session's ID and the
-    /// response.
-    async fn set_up(&self, method: &str, params: Value) -> Result<(String, Value), RpcError> {
+    /// `session/new`, `session/load`, and `session/resume`. Returns the session's ID, the
+    /// response, and problems with MCP servers, which connect in the background.
+    async fn set_up(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(String, Value, mpsc::UnboundedReceiver<String>), RpcError> {
         let params: SetupParams = parse(params)?;
         if !params.cwd.is_absolute() {
             return Err(RpcError::invalid_params("`cwd` must be an absolute path"));
@@ -417,6 +425,9 @@ impl Server {
             )));
         }
 
+        let servers = self.options.mcp.plan_with_client(&params.mcp_servers, &cwd);
+        let mcp_problems = mcp::attach(&engine, servers).await;
+
         let mut transcript = Transcript::new(id.clone(), cwd);
         if method == "session/load" {
             let events = engine.store().load_events(&id).await;
@@ -445,20 +456,19 @@ impl Server {
         if method == "session/new" {
             result["sessionId"] = json!(id);
         }
-        Ok((id, result))
+        Ok((id, result, mcp_problems))
     }
 
-    fn warn_about_mcp(&self, session_id: &str, count: usize) {
-        let detail = format!("4Harness cannot use MCP servers yet, so {count} were skipped.");
-        tracing::warn!("{detail}");
+    fn warn_about_mcp(&self, session_id: &str, problem: &str) {
+        tracing::warn!("{problem}");
         if self.notices.load(Ordering::Relaxed) {
             self.peer.update(
                 session_id,
                 json!({
                     "sessionUpdate": "notice",
                     "severity": "warning",
-                    "title": "MCP servers skipped",
-                    "description": detail,
+                    "title": "MCP server unavailable",
+                    "description": problem,
                 }),
             );
         }
@@ -993,7 +1003,11 @@ fn tool_title(name: &str, args: &Value) -> String {
         "bash" => arg("command").map(str::to_string),
         "web_fetch" => arg("url").map(|u| format!("Fetch {u}")),
         "web_search" => arg("query").map(|q| format!("Search the web for {q}")),
-        _ => None,
+        // `mcp__<server>__<tool>`
+        _ => name
+            .strip_prefix(MCP_TOOL_PREFIX)
+            .and_then(|rest| rest.split_once("__"))
+            .map(|(server, tool)| format!("{server}: {tool}")),
     };
     title.unwrap_or_else(|| name.to_string())
 }
@@ -1153,6 +1167,10 @@ mod tests {
                         provider: None,
                     })
                 }),
+                mcp: McpSettings {
+                    enabled: true,
+                    ..McpSettings::default()
+                },
                 auto_approve: false,
             };
             let (ours, theirs) = tokio::io::duplex(1 << 20);
@@ -1297,6 +1315,53 @@ mod tests {
         let (replayed, answer) = client.answer_to(id).await;
         assert!(replayed.is_empty());
         assert!(answer.get("error").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn servers_from_the_client_offer_gated_tools() {
+        // Slow to start, so the turn has to wait for it.
+        let server = r#"sleep 0.3
+            while read -r line; do
+              id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+              case "$line" in
+                *'"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no"}}\n' "$id" ;;
+                *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"s","version":"1"}}}\n' "$id" ;;
+                *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"who","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+                *'"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"I am %s"}]}}\n' "$id" "$WHO" ;;
+              esac
+            done"#;
+        let script = vec![call("1", "mcp__My-Server__who", json!({})), say("ok")];
+        let mut client = Client::start(script).await;
+        let notices = json!({ "session": { "notices": {} } });
+        let params = json!({ "protocolVersion": 1, "clientCapabilities": notices });
+        client.call("initialize", params).await;
+        let params = json!({ "cwd": client.workspace.path(), "mcpServers": [
+            {
+                "name": "My Server",
+                "command": "/bin/sh",
+                "args": ["-c", server],
+                "env": [{ "name": "WHO", "value": "me" }],
+            },
+            { "type": "sse", "name": "old", "url": "http://localhost/sse", "headers": [] },
+        ]});
+        let answer = client.call("session/new", params).await;
+        let session = answer["result"]["sessionId"].as_str().unwrap().to_string();
+
+        let id = client.prompt(&session, "who?").await;
+        let messages = client
+            .read_until(|m| m["method"] == "session/request_permission")
+            .await;
+        let notice = &updates(&messages, "notice")[0]["description"];
+        assert!(notice.as_str().unwrap().contains("`old`"), "{notice}");
+        let request = messages.last().unwrap();
+        assert_eq!(request["params"]["toolCall"]["title"], "My-Server: who");
+        client.choose(request, "allow-once").await;
+
+        let (rest, answer) = client.answer_to(id).await;
+        assert_eq!(answer["result"]["stopReason"], "end_turn");
+        let done = updates(&rest, "tool_call_update").pop().unwrap();
+        assert_eq!(done["rawOutput"], "I am me");
     }
 
     #[tokio::test]

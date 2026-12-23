@@ -800,7 +800,8 @@ fn resolve_workspace_child(workspace_root: &Path, raw_path: &str) -> PathBuf {
     resolve_normalized_path(workspace_root, Path::new(raw_path))
 }
 
-fn clip_middle(text: &str, max_chars: usize) -> String {
+/// Shortens long tool output by cutting out its middle.
+pub fn clip_middle(text: &str, max_chars: usize) -> String {
     let char_count = text.chars().count();
     if char_count <= max_chars {
         return text.to_string();

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 mod process;
 
-pub use process::{kill_running_commands, termination_signal};
+pub use process::{kill_running_commands, stop_running_commands, termination_signal, CommandGroup};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

@@ -17,6 +17,8 @@ use harness_providers::{
 };
 use serde::Deserialize;
 
+use crate::mcp::{McpSettings, ServerEntry};
+
 /// Name of the built-in endpoint.
 pub const OPENAI: &str = "openai";
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -71,6 +73,8 @@ struct ConfigFile {
     default_endpoint: Option<String>,
     #[serde(default)]
     endpoints: BTreeMap<String, EndpointConfig>,
+    #[serde(default)]
+    mcp_servers: BTreeMap<String, ServerEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,9 +92,9 @@ struct EndpointConfig {
     read_timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum AuthConfig {
+pub enum AuthConfig {
     #[default]
     None,
     BearerEnv {
@@ -241,6 +245,22 @@ impl EndpointArgs {
             .with_context(|| format!("endpoint `{name}`"))
     }
 
+    /// The MCP servers in the operator's config file.
+    pub fn mcp_settings(
+        &self,
+        enabled: bool,
+        config_dir: Option<&Path>,
+        project_env: &[String],
+    ) -> Result<McpSettings> {
+        let (config, config_dir) = self.load_config(config_dir)?;
+        Ok(McpSettings {
+            enabled,
+            servers: config.mcp_servers,
+            config_dir,
+            project_env: project_env.to_vec(),
+        })
+    }
+
     fn openai(&self) -> Result<Endpoint> {
         let key = Arc::new(DynamicBearerAuth::new(
             self.api_key.clone(),
@@ -286,28 +306,15 @@ impl EndpointArgs {
     }
 }
 
-impl EndpointConfig {
-    #[allow(clippy::too_many_arguments)]
-    fn resolve(
+impl AuthConfig {
+    /// `project_env` is as for [`EndpointArgs::resolve`].
+    pub fn resolve(
         self,
-        name: String,
         typed_key: Option<String>,
-        typed_model: Option<String>,
-        fallback_model: Option<String>,
-        typed_dialect: Option<OpenAiDialectKind>,
         config_dir: &Path,
         project_env: &[String],
-    ) -> Result<Endpoint> {
-        check_base_url(&self.base_url)?;
-        if typed_key.is_some()
-            && !matches!(
-                self.auth,
-                AuthConfig::BearerEnv { .. } | AuthConfig::HeaderEnv { .. }
-            )
-        {
-            bail!("--api-key has no effect here; this endpoint does not use an API key");
-        }
-        let (credentials, auth): (Credentials, Arc<dyn AuthStrategy>) = match self.auth {
+    ) -> Result<(Credentials, Arc<dyn AuthStrategy>)> {
+        Ok(match self {
             AuthConfig::None => (Credentials::None, Arc::new(NoAuth)),
             AuthConfig::BearerEnv { env } => {
                 harness_sandbox::mark_sensitive_env_var(&env);
@@ -335,11 +342,42 @@ impl EndpointConfig {
                 let auth = RefreshingBearerAuth::new(Arc::new(refresher));
                 (Credentials::Command(program), Arc::new(auth))
             }
-        };
-        let path = |p: PathBuf| match p.strip_prefix("~") {
-            Ok(rest) => std::env::var_os("HOME").map_or(p.clone(), |h| PathBuf::from(h).join(rest)),
-            Err(_) => config_dir.join(p),
-        };
+        })
+    }
+}
+
+/// A path from the config file: relative to the file's directory, with `~` for the home directory.
+pub fn config_path(config_dir: &Path, path: &Path) -> PathBuf {
+    match (path.strip_prefix("~"), std::env::var_os("HOME")) {
+        (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
+        (Ok(_), None) => path.to_path_buf(),
+        (Err(_), _) => config_dir.join(path),
+    }
+}
+
+impl EndpointConfig {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        self,
+        name: String,
+        typed_key: Option<String>,
+        typed_model: Option<String>,
+        fallback_model: Option<String>,
+        typed_dialect: Option<OpenAiDialectKind>,
+        config_dir: &Path,
+        project_env: &[String],
+    ) -> Result<Endpoint> {
+        check_base_url(&self.base_url)?;
+        if typed_key.is_some()
+            && !matches!(
+                self.auth,
+                AuthConfig::BearerEnv { .. } | AuthConfig::HeaderEnv { .. }
+            )
+        {
+            bail!("--api-key has no effect here; this endpoint does not use an API key");
+        }
+        let (credentials, auth) = self.auth.resolve(typed_key, config_dir, project_env)?;
+        let path = |p: PathBuf| config_path(config_dir, &p);
         let client_cert = match (self.client_cert_file, self.client_key_file) {
             (Some(cert), Some(key)) => Some((path(cert), path(key))),
             (None, None) => None,
@@ -512,6 +550,6 @@ ca_file = "corp-ca.pem"
         for name in config.endpoints.keys() {
             resolve_with(example, &["-e", name, "-m", "m"]).unwrap();
         }
-        assert!(!config.endpoints.is_empty());
+        assert!(!config.endpoints.is_empty() && !config.mcp_servers.is_empty());
     }
 }

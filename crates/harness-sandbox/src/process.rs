@@ -5,21 +5,23 @@
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::time::Duration;
 
 static RUNNING: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 /// Kills the process group on drop unless the command [`finished`](Self::finished).
-pub(crate) struct CommandGroup(Option<u32>);
+pub struct CommandGroup(Option<u32>);
 
 impl CommandGroup {
-    pub(crate) fn new(leader: Option<u32>) -> Self {
+    /// `leader` must be the ID of a child that leads its own process group and is not reaped yet.
+    pub fn new(leader: Option<u32>) -> Self {
         if let Some(id) = leader {
             RUNNING.lock().expect("process lock poisoned").insert(id);
         }
         Self(leader)
     }
 
-    pub(crate) fn finished(mut self) {
+    pub fn finished(mut self) {
         if let Some(id) = self.0.take() {
             RUNNING.lock().expect("process lock poisoned").remove(&id);
         }
@@ -41,6 +43,17 @@ pub fn kill_running_commands() {
     for id in RUNNING.lock().expect("process lock poisoned").iter() {
         kill_group(*id);
     }
+}
+
+/// Gives commands that are already stopping up to `grace` to finish, then kills the rest.
+pub async fn stop_running_commands(grace: Duration) {
+    let idle = async {
+        while !RUNNING.lock().expect("process lock poisoned").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let _ = tokio::time::timeout(grace, idle).await;
+    kill_running_commands();
 }
 
 #[cfg(unix)]

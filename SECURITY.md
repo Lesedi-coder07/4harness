@@ -15,12 +15,13 @@
    - Web requests are GET only, carry no cookies or credentials, and are refused if they contain a recognizable secret.
    - On macOS, `bash` commands have no network access unless an operator approves it.
 8. **Commands Ask by Default:** Only plain read-only shell commands run without approval, plus prefixes the operator allows with `--bash-allow`.
-9. **Authenticated Daemon:** Every `/v1` route of `4harness serve` needs a bearer token, and no cross-origin access is granted to web pages.
+9. **Authenticated Daemon:** Every `/v1` route of `4harness serve` needs a bearer token, and no cross-origin access is granted to web pages. A browser can sign in with a one-time link instead. It gets an `HttpOnly`, `SameSite=Strict` cookie that works only for session routes and only from the daemon's own pages, not from other servers on localhost.
 
 ### Known Limits
 
 - The hash chain has no secret key. Someone who can write to the database, such as the user who runs 4Harness, can rebuild a session's chain or delete a session.
 - The daemon has one token for everything, and the `approver` name is whatever the client sends. Use a gateway if you need to know who approved something.
+- Browsers send cookies to every port of a host, so another server on the same machine that a signed-in browser visits can see the daemon's cookie. It is valid for at most 12 hours.
 - Without Seatbelt, a command you approve can read `.env` files, the session database, and the daemon token.
 - A pending approval stores the command as written, secrets included. It is deleted once resolved, but can remain in SQLite's write-ahead log until that is overwritten.
 - A command that moves itself into a new session (`setsid`) can outlive its timeout, as can a background process left by a command that finished.

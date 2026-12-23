@@ -4,7 +4,7 @@ Thanks for contributing to 4Harness!
 
 ## Development Prerequisites
 
-- **Rust** `1.85+` (`rustup update stable`)
+- **Rust** `1.88+` (`rustup update stable`)
 
 ## Quick Verification Commands
 
