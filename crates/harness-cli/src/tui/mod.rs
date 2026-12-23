@@ -1162,7 +1162,7 @@ fn prompt_lead(label: &str) -> [Span; 2] {
 
 /// What a session-wide grant covers: the tool and the reason it asked. When the reason does not
 /// say what the command does, the grant covers only that exact call.
-fn grant_key(approval: &ApprovalRequest) -> (String, String) {
+pub(crate) fn grant_key(approval: &ApprovalRequest) -> (String, String) {
     let mut key = approval.reason.clone();
     if key.contains(CAN_RUN_ANYTHING) {
         key.push('\n');

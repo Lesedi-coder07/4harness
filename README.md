@@ -177,6 +177,32 @@ Tools cannot read or write secret `.env` files (`.env.example` is fine). On macO
 
 ---
 
+## Use in T3 Code, Zed, and Other ACP Clients (`4harness acp`)
+
+`4harness acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) (v1) on stdin and stdout. The client starts it, so do not run it yourself.
+
+In T3 Code, open **Settings → Providers → Add provider → Show more → Local ACP command** (menu names may differ between versions):
+
+| Field | Value |
+| :--- | :--- |
+| Command | The full path that `which 4harness` prints |
+| Arguments | `acp`, then any flags, one per row, such as `--endpoint` and `azure` |
+
+In Zed's `settings.json`:
+
+```json
+{ "agent_servers": { "4Harness": { "type": "custom", "command": "4harness", "args": ["acp"] } } }
+```
+
+Put your API key in `~/.config/harness/.env`, because apps often start without your shell's environment.
+
+- **Works:** streamed replies and reasoning, tool calls with diffs, approvals, stopping a turn, resuming threads, and choosing the model and reasoning effort.
+- **Approvals** follow [the same rules](#approvals) as the terminal. Edits inside the workspace do not ask, even if the client has a stricter mode. A client's full-access mode may approve requests for you.
+- **Not supported yet:** MCP servers passed by the client (skipped with a warning) and image or audio prompts.
+- Sessions are stored with the project's others, so `4harness sessions verify <id>` covers them. The client chooses the workspace, so `--workspace` has no effect.
+
+---
+
 ## Headless HTTP + SSE Daemon (`4harness serve`)
 
 Start the daemon:
@@ -225,7 +251,7 @@ harness/
 │   ├── harness-storage/    # SQLite WAL append-only event store & history projector
 │   ├── harness-core/       # Parallel async turn engine & stateless HITL pause/resume
 │   ├── harness-server/     # Axum HTTP/SSE control plane & outbound remote worker queue
-│   └── harness-cli/        # Single-binary CLI, terminal UI, and `4harness serve`
+│   └── harness-cli/        # Single-binary CLI, terminal UI, `4harness serve`, and `4harness acp`
 └── docs/
     ├── ARCHITECTURE.md     # Full Laptop + Customer VPC system design
     └── ROADMAP.md          # Phased roadmap (MCP host, Postgres/NATS, Cedar, K8s gVisor)
