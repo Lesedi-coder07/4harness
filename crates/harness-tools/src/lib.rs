@@ -846,6 +846,7 @@ mod tests {
                     })
                     .to_string(),
                     item_id: None,
+                    extra: None,
                 },
                 &ctx,
             )
@@ -868,6 +869,7 @@ mod tests {
                     })
                     .to_string(),
                     item_id: None,
+                    extra: None,
                 },
                 &ctx,
             )
@@ -895,6 +897,7 @@ mod tests {
                     })
                     .to_string(),
                     item_id: None,
+                    extra: None,
                 },
                 &ctx,
             )
@@ -912,6 +915,7 @@ mod tests {
                     name: "read_file".into(),
                     arguments: json!({ "path": "src/hello.rs" }).to_string(),
                     item_id: None,
+                    extra: None,
                 },
                 &ctx,
             )
@@ -962,6 +966,7 @@ mod tests {
                 name: "bash".into(),
                 arguments: json!({ "command": "x", "network": requested }).to_string(),
                 item_id: None,
+                extra: None,
             };
             let out = BashTool.execute(&call, &ctx).await.output;
             assert!(

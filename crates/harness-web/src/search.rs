@@ -298,6 +298,7 @@ mod tests {
             name: "web_search".into(),
             arguments: args.to_string(),
             item_id: None,
+            extra: None,
         };
         tool.execute(&call, &ctx).await
     }

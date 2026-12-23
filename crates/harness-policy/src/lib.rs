@@ -419,6 +419,7 @@ mod tests {
             name: "read_file".into(),
             arguments: r#"{"path":"../../etc/passwd"}"#.into(),
             item_id: None,
+            extra: None,
         };
         assert!(matches!(
             engine.evaluate(&escape_call, &tmp),
@@ -430,6 +431,7 @@ mod tests {
             name: "read_file".into(),
             arguments: r#"{"path":".env"}"#.into(),
             item_id: None,
+            extra: None,
         };
         assert!(matches!(
             engine.evaluate(&dotenv_call, &tmp),
@@ -441,6 +443,7 @@ mod tests {
             name: "read_file".into(),
             arguments: r#"{"path":".env.example"}"#.into(),
             item_id: None,
+            extra: None,
         };
         assert_eq!(engine.evaluate(&example_call, &tmp), PolicyDecision::Allow);
     }
@@ -455,6 +458,7 @@ mod tests {
             name: "bash".into(),
             arguments: r#"{"command":"git push --force origin main"}"#.into(),
             item_id: None,
+            extra: None,
         };
         assert!(matches!(
             engine.evaluate(&force_push, ws),
@@ -466,6 +470,7 @@ mod tests {
             name: "bash".into(),
             arguments: r#"{"command":"cat ~/.ssh/id_ed25519"}"#.into(),
             item_id: None,
+            extra: None,
         };
         assert!(matches!(
             engine.evaluate(&ssh_steal, ws),
@@ -479,6 +484,7 @@ mod tests {
             name: name.into(),
             arguments: args.to_string(),
             item_id: None,
+            extra: None,
         };
         match engine.evaluate(&call, Path::new("/tmp")) {
             PolicyDecision::Allow => "allow".into(),

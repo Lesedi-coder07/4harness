@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -60,6 +60,14 @@ pub trait SandboxDriver: Send + Sync {
     async fn execute(&self, spec: CommandSpec) -> Result<CommandOutput, SandboxError>;
 }
 
+static CONFIGURED_SECRETS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Withholds `key` from tool subprocesses even if its name does not look like a secret's.
+pub fn mark_sensitive_env_var(key: &str) {
+    let mut configured = CONFIGURED_SECRETS.write().expect("secrets lock poisoned");
+    configured.push(key.to_ascii_uppercase());
+}
+
 /// Determines whether an environment variable name holds sensitive credentials
 /// that must never leak into agent-spawned tool subprocesses.
 pub fn is_sensitive_env_var(key: &str) -> bool {
@@ -72,6 +80,7 @@ pub fn is_sensitive_env_var(key: &str) -> bool {
         "AZURE_OPENAI_API_KEY",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
         "GITHUB_TOKEN",
         "GH_TOKEN",
         "GITLAB_TOKEN",
@@ -81,7 +90,12 @@ pub fn is_sensitive_env_var(key: &str) -> bool {
         "REDIS_URL",
         "VAULT_TOKEN",
     ];
-    if EXACT_DENY.contains(&upper.as_str()) {
+    if EXACT_DENY.contains(&upper.as_str())
+        || CONFIGURED_SECRETS
+            .read()
+            .expect("secrets lock poisoned")
+            .contains(&upper)
+    {
         return true;
     }
 
@@ -167,6 +181,9 @@ impl SeatbeltSandbox {
                 "(deny file-read*\n  \
                    (subpath \"{home_clean}/.ssh\")\n  \
                    (subpath \"{home_clean}/.aws\")\n  \
+                   (subpath \"{home_clean}/.azure\")\n  \
+                   (subpath \"{home_clean}/.config/gcloud\")\n  \
+                   (subpath \"{home_clean}/.config/harness\")\n  \
                    (subpath \"{home_clean}/.gnupg\"))\n"
             ));
         }

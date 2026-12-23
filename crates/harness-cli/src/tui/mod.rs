@@ -28,11 +28,11 @@ use harness_proto::{
     ApprovalRequest, PolicyDecision, ReasoningEffort, SessionEvent, TokenUsage, ToolCall,
     ToolResult, ToolSource, TurnStreamEvent,
 };
-use harness_providers::{
-    ComposedHttpProvider, DynamicBearerAuth, OpenAiDialectKind, ProviderError,
-};
+use harness_providers::{ComposedHttpProvider, ProviderError};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+
+use crate::endpoint::{Credentials, Endpoint};
 
 use self::editor::Editor;
 use self::picker::Picker;
@@ -43,7 +43,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show commands and key bindings"),
     ("/model", "Pick a model, or /model <name>"),
     ("/effort", "Set reasoning effort: none…xhigh, or default"),
-    ("/key", "Set the OpenAI API key for this run"),
+    ("/key", "Set the endpoint's API key for this run"),
     ("/tools", "List available tools"),
     ("/session", "Show session details"),
     ("/verify", "Verify the session's hash chain"),
@@ -58,14 +58,11 @@ const GUTTER: usize = 9;
 pub struct TuiOptions {
     pub engine: Arc<HarnessEngine>,
     pub provider: Arc<ComposedHttpProvider>,
-    pub auth: Arc<DynamicBearerAuth>,
+    pub endpoint: Endpoint,
     pub session_id: String,
     pub resumed: bool,
     pub workspace: PathBuf,
     pub db_path: PathBuf,
-    pub base_url: Option<String>,
-    /// Set when the operator chose a wire dialect, so `/model` leaves it alone.
-    pub pinned_dialect: Option<OpenAiDialectKind>,
     pub auto_approve: bool,
 }
 
@@ -280,13 +277,16 @@ impl App {
             span(env!("CARGO_PKG_VERSION"), DIM),
         ]));
         self.gap();
-        let model = format!("{} · {}", self.model, self.effort_label());
+        let mut model = format!("{} · {}", self.model, self.effort_label());
+        if !self.opts.endpoint.is_builtin() {
+            model.push_str(&format!(" · {}", self.opts.endpoint.name));
+        }
         self.note("model", DIM, &model, PLAIN);
         let guard = self.opts.engine.sandbox_driver_name().to_string();
         self.note("guard", DIM, &guard, PLAIN);
         let root = self.opts.workspace.display().to_string();
         self.note("root", DIM, &root, PLAIN);
-        if !self.opts.auth.has_token() {
+        if self.opts.endpoint.key().is_some_and(|key| !key.has_token()) {
             self.note("key", YELLOW, "not set, add one with /key", YELLOW);
         }
         if self.opts.auto_approve {
@@ -781,16 +781,8 @@ impl App {
     }
 
     async fn sync_dialect(&mut self) {
-        let base = self
-            .opts
-            .base_url
-            .clone()
-            .or_else(|| std::env::var("OPENAI_BASE_URL").ok());
-        let kind = self
-            .opts
-            .pinned_dialect
-            .unwrap_or_else(|| OpenAiDialectKind::auto_for_endpoint(&self.model, base.as_deref()));
-        self.opts.provider.set_dialect_kind(kind).await;
+        let provider = &self.opts.provider;
+        self.opts.endpoint.sync_dialect(provider, &self.model).await;
     }
 
     fn effort_label(&self) -> String {
@@ -847,18 +839,35 @@ impl App {
                     }
                 }
             }
-            "/key" if arg.is_empty() => {
-                let status = match self.opts.auth.masked_token() {
-                    Some(masked) => format!("Current key: {masked}. Replace with /key sk-..."),
-                    None => "No key set. Type /key sk-... (input is masked)".into(),
+            "/key" => {
+                let key = match &self.opts.endpoint.credentials {
+                    Credentials::Key(key) => key.clone(),
+                    Credentials::None => {
+                        self.detail("This endpoint does not use an API key", PLAIN);
+                        return Ok(());
+                    }
+                    Credentials::Command(program) => {
+                        let msg = format!("This endpoint gets its tokens from `{program}`");
+                        self.detail(&msg, PLAIN);
+                        return Ok(());
+                    }
                 };
-                self.detail(&status, PLAIN);
-                self.editor.set("/key ");
+                if arg.is_empty() {
+                    let status = match key.masked_token() {
+                        Some(masked) => format!("Current key: {masked}. Replace with /key <key>"),
+                        None => "No key set. Type /key <key> (input is masked)".into(),
+                    };
+                    self.detail(&status, PLAIN);
+                    self.editor.set("/key ");
+                } else {
+                    match key.set_token(arg) {
+                        Ok(()) => {
+                            self.detail("API key set for this run (not written to disk)", GREEN)
+                        }
+                        Err(err) => self.detail(&err.to_string(), RED),
+                    }
+                }
             }
-            "/key" => match self.opts.auth.set_token(arg) {
-                Ok(()) => self.detail("API key set for this run (not written to disk)", GREEN),
-                Err(err) => self.detail(&err.to_string(), RED),
-            },
             "/tools" => {
                 for t in engine.tool_definitions().await {
                     let badge = match t.source {
@@ -873,8 +882,10 @@ impl App {
             }
             "/session" => {
                 let info = format!(
-                    "session:   {session}\nmodel:     {}\nsandbox:   {}\nworkspace: {}\ndatabase:  {}",
+                    "session:   {session}\nmodel:     {}\nendpoint:  {} ({})\nsandbox:   {}\nworkspace: {}\ndatabase:  {}",
                     self.model,
+                    self.opts.endpoint.name,
+                    self.opts.endpoint.base_url,
                     engine.sandbox_driver_name(),
                     self.opts.workspace.display(),
                     self.opts.db_path.display()

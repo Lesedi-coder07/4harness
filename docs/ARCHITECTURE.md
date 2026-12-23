@@ -106,6 +106,8 @@ Do **not** rely on third-party Rust LLM wrapper crates, and do **not** couple wi
    * `SseFramer` (`text/event-stream`) — Used by OpenAI, Azure, Direct Anthropic, Vertex, and internal gateways.
    * `AwsEventStreamFramer` (`application/vnd.amazon.eventstream` via `aws-smithy-eventstream`) — Unwraps Bedrock's binary CRC-framed chunks and feeds the inner JSON straight into `AnthropicMessages` or `BedrockConverse`.
 
+> **Implemented so far:** the two OpenAI dialects, static keys, command-issued tokens, `ca_file`, and mTLS, configured as shown in [`harness.example.toml`](../harness.example.toml). The Anthropic, Bedrock Converse, and Gemini dialects, SigV4, and the profile syntax below are still planned.
+
 #### Logical Model Profiles (Decoupling Agent Code from Cloud Endpoints)
 Agents request logical aliases (e.g., `"default"`, `"fast"`) while config maps capabilities separately from custom Azure deployment names or AWS Inference Profile ARNs:
 

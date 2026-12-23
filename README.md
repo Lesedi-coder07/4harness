@@ -8,7 +8,8 @@
 
 ## Highlights (v0.1.0)
 
-- **Zero-Ceremony OpenAI Platform Support:** Export `OPENAI_API_KEY` from [platform.openai.com](https://platform.openai.com/api-keys) and run immediately. Supports both OpenAI **Chat Completions (`/v1/chat/completions`)** and **Responses (`/v1/responses`)** streaming SSE dialects, plus Azure OpenAI and OpenAI-compatible VPC gateways (`OPENAI_BASE_URL`).
+- **Zero-Ceremony OpenAI Platform Support:** Export `OPENAI_API_KEY` from [platform.openai.com](https://platform.openai.com/api-keys) and run immediately. Supports both OpenAI **Chat Completions (`/v1/chat/completions`)** and **Responses (`/v1/responses`)** streaming SSE dialects.
+- **Private Cloud and Self-Hosted Models:** Named endpoints for Azure OpenAI, Amazon Bedrock, Google Vertex AI, vLLM, Ollama, and internal gateways, with short-lived tokens, private certificate authorities, and mutual TLS. See [Private Cloud and Self-Hosted Models](#private-cloud-and-self-hosted-models).
 - **6 Native Rust Fast-Path Tools (Zero External Binaries Required):**
   | Tool | Implementation |
   | :--- | :--- |
@@ -22,7 +23,7 @@
 - **Defense-in-Depth Enterprise Security:**
   - **Child Env Secret Stripping:** `OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`, and `*_API_KEY` / `*_SECRET` variables are stripped from every `bash` tool subprocess—prompt injection running `env` cannot exfiltrate host credentials.
   - **Linear-Time `O(n)` DLP Redaction:** `Aho-Corasick` pre-filtered regex pipeline scrubs leaked API keys, AWS keys, GitHub PATs, Slack tokens, JWTs, and PEM private keys before tool outputs reach external LLMs or persisted logs.
-  - **OS Kernel Sandboxing:** Dynamic macOS Seatbelt (`sandbox-exec`) profile restricts filesystem writes strictly to the workspace + temp directories and denies reads to `~/.ssh`, `~/.aws`, and `~/.gnupg`.
+  - **OS Kernel Sandboxing:** Dynamic macOS Seatbelt (`sandbox-exec`) profile restricts filesystem writes strictly to the workspace + temp directories and denies reads to `~/.ssh`, `~/.gnupg`, `~/.config/harness`, and the AWS, Azure, and Google Cloud credential directories.
   - **Stateless Human-in-the-Loop (HITL) Gates:** Destructive commands (`git push --force`, `rm -rf`, `kubectl apply`, `terraform destroy`, `sudo`) pause execution cleanly without holding open sockets until approved.
   - **SHA-256 Hash-Chained Audit Trail:** Every session event in SQLite WAL is cryptographically linked (`prev_hash` → `event_hash`) and verifiable via `4harness sessions verify <id>`.
 - **Language-Agnostic HTTP + SSE Control Plane & Worker Queue (`4harness serve`):** Any internal service (Rust, Python, Go, TypeScript, `curl`) can create sessions, stream SSE turns, resolve HITL approvals, or attach remote tool workers over plain HTTP + JSON + SSE.
@@ -74,6 +75,56 @@ Verify your environment, OS sandbox driver, and SQLite WAL store:
 ```
 
 The terminal UI draws each turn along one vertical line: the gutter names who acted (`you`, `4h`, `read`, `edit`, `run`, `gate`), and a strip above the prompt shows whether it is ready, busy, or waiting at a gate. Gated actions wait for `y` (once), `a` (the same tool and reason, this session), or `n`. Your normal terminal scrollback is kept. Type `/` for the command menu (`/model`, `/effort`, `/key`, `/tools`, `/verify`, `/events`, `/session`, `/new`, `/quit`). `/model` opens a selector of the models your API key can use (type to filter, ↑/↓, enter), and `/model <name>` switches directly. `esc` stops a turn, and `alt+enter` inserts a newline. Use `--plain` for the line-based REPL, which is also used when input or output is not a terminal.
+
+---
+
+## Private Cloud and Self-Hosted Models
+
+Any server with an OpenAI-compatible API (`/chat/completions` or `/responses`) can run the agent. Name your servers in `~/.config/harness/config.toml`:
+
+```toml
+default_endpoint = "ollama"
+
+[endpoints.ollama]
+base_url = "http://localhost:11434/v1"
+model = "qwen3-coder"
+
+[endpoints.azure]
+base_url = "https://YOUR-RESOURCE.openai.azure.com/openai/v1"
+model = "your-deployment"
+dialect = "openai-responses"
+auth = { type = "header_env", header = "api-key", env = "AZURE_OPENAI_API_KEY" }
+```
+
+```bash
+4harness --endpoint azure doctor   # checks the network path, certificates, credentials, and model
+4harness --endpoint azure          # or set HARNESS_ENDPOINT
+4harness --endpoint openai         # OpenAI is always available
+```
+
+[`harness.example.toml`](harness.example.toml) has entries for Ollama, vLLM, Azure (API key or Entra ID), Bedrock, Vertex AI, and gateways.
+
+| Setting | Meaning |
+| :--- | :--- |
+| `base_url` | Required. The part of the URL before `/chat/completions` or `/responses` |
+| `model` | Model or deployment name. `--model` overrides it; `HARNESS_MODEL` applies only if it is missing |
+| `dialect` | `openai-chat` or `openai-responses`. Without it, OpenAI reasoning model names such as `gpt-5` use Responses and the rest use Chat |
+| `auth` | `none` (default), `bearer_env`, `header_env`, or `command` |
+| `ca_file` | PEM bundle for a private certificate authority. The operating system's certificate store is not used |
+| `client_cert_file`, `client_key_file` | PEM client certificate and key for mutual TLS |
+| `read_timeout_secs` | Longest wait for the next data from the server (default 120). Raise it for slow model loads |
+| `api_version` | Azure's `api-version`, only for its older non-`v1` URLs |
+
+`command` runs a program that prints a token, such as `az`, `gcloud`, or `cat` on a mounted secret. The token is reused for `ttl_secs` (default 300) and fetched again if the server rejects it.
+
+Things to know:
+
+- **Where prompts go:** prompts are sent only to the selected endpoint. `web_search` is removed unless the endpoint is OpenAI's own API. `web_fetch` can still read public pages; use `--web off` to remove it.
+- **Your OpenAI key** is never sent to a configured endpoint unless that endpoint names `OPENAI_API_KEY`.
+- **The config file is yours only.** It is never read from a project, and a project's `.env` cannot choose an endpoint or set a proxy.
+- **Ollama** defaults to a 4k context on machines with under 24 GiB of VRAM, which is too small for an agent. Its documentation recommends at least 64000: `OLLAMA_CONTEXT_LENGTH=64000 ollama serve`.
+- **vLLM** needs `--enable-auto-tool-choice` and the `--tool-call-parser` for your model, or it cannot call tools.
+- **Bedrock's** runtime endpoint and Vertex may have no model list, so type names with `/model <name>`. Bedrock's Converse and SigV4 signing are not supported; use a Bedrock API key.
 
 ---
 

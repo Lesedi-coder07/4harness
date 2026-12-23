@@ -5,11 +5,11 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use clap::{Args, ValueEnum};
 use harness_policy::{NetworkAccess, WebPolicy};
-use harness_providers::{is_official_openai_base_url, AuthStrategy};
+use harness_providers::is_official_openai_base_url;
 use harness_tools::ToolRegistry;
 use harness_web::{OpenAiWebSearch, WebSearchBackend};
 
-const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+use crate::endpoint::Endpoint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Switch {
@@ -97,23 +97,14 @@ impl WebArgs {
 
     /// Built-in tools plus the enabled web tools. Search needs OpenAI's own API, because
     /// compatible gateways do not offer the hosted search tool.
-    pub fn build_tools(
-        &self,
-        policy: &WebPolicy,
-        auth: Arc<dyn AuthStrategy>,
-        base_url: Option<&str>,
-        model: &str,
-    ) -> Result<ToolRegistry> {
+    pub fn build_tools(&self, policy: &WebPolicy, endpoint: &Endpoint) -> Result<ToolRegistry> {
         let mut tools = ToolRegistry::with_builtin_defaults();
         if self.web == Switch::Off {
             return Ok(tools);
         }
-        let search = if is_official_openai_base_url(base_url) {
-            let base_url = base_url
-                .filter(|u| !u.trim().is_empty())
-                .unwrap_or(OPENAI_BASE_URL);
-            let model = self.search_model.as_deref().unwrap_or(model);
-            let backend = OpenAiWebSearch::new(auth, base_url, model)?;
+        let search = if is_official_openai_base_url(Some(&endpoint.base_url)) {
+            let model = self.search_model.as_deref().unwrap_or(&endpoint.model);
+            let backend = OpenAiWebSearch::new(endpoint.auth.clone(), &endpoint.base_url, model)?;
             Some(Arc::new(backend) as Arc<dyn WebSearchBackend>)
         } else {
             None
@@ -124,13 +115,20 @@ impl WebArgs {
 }
 
 /// Settings that a project's `.env` may not set. Opening an untrusted repository must not
-/// loosen network rules, send the operator's API key to another server, or point at a
-/// different global config file that would do either.
+/// loosen network rules, send the operator's prompts or API key to another server (directly
+/// or through a proxy), or point at a different global config file that would do either.
 pub fn operator_only(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
     key.starts_with("HARNESS_WEB")
         || matches!(
-            key,
+            key.as_str(),
             "OPENAI_BASE_URL"
+                | "HARNESS_ENDPOINT"
+                | "HARNESS_CONFIG"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
                 | "HARNESS_BASH_NETWORK"
                 | "HARNESS_HOME"
                 | "XDG_CONFIG_HOME"

@@ -600,6 +600,7 @@ mod tests {
                         name: "bash".into(),
                         arguments: "{}".into(),
                         item_id: None,
+                        extra: None,
                     }],
                     reasoning_items: vec![],
                     usage: TokenUsage::default(),

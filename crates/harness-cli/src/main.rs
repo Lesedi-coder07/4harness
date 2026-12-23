@@ -1,5 +1,6 @@
 //! `4harness` — Single-binary Enterprise Agent CLI, interactive TUI, and HTTP+SSE daemon.
 
+mod endpoint;
 mod tui;
 mod web;
 
@@ -9,18 +10,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use harness_core::{EngineConfig, HarnessEngine, TurnOutcome};
 use harness_policy::{EnterprisePolicyEngine, NetworkAccess, PolicyConfig, SecretRedactor};
 use harness_proto::{
     ApprovalRequest, PolicyDecision, ReasoningEffort, ToolSource, TurnStreamEvent,
 };
-use harness_providers::{
-    AuthStrategy, ComposedHttpProvider, DynamicBearerAuth, ModelProvider, OpenAiDialectKind,
-};
+use harness_providers::{ComposedHttpProvider, ModelProvider, ProviderError};
 use harness_sandbox::{select_sandbox, SandboxMode, SeatbeltSandbox};
 use harness_storage::{EventStore, SqliteEventStore};
 use tokio::sync::mpsc;
+
+use endpoint::{Credentials, Endpoint, EndpointArgs};
 
 const CYAN: &str = "\x1b[36m";
 const GREEN: &str = "\x1b[32m";
@@ -29,21 +30,6 @@ const RED: &str = "\x1b[31m";
 const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliDialect {
-    OpenaiChat,
-    OpenaiResponses,
-}
-
-impl From<CliDialect> for OpenAiDialectKind {
-    fn from(d: CliDialect) -> Self {
-        match d {
-            CliDialect::OpenaiChat => OpenAiDialectKind::OpenaiChat,
-            CliDialect::OpenaiResponses => OpenAiDialectKind::OpenaiResponses,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliReasoningEffort {
@@ -92,32 +78,12 @@ impl From<CliSandbox> for SandboxMode {
     about = "Fast, security-hardened enterprise AI agent runtime (CLI + HTTP/SSE Daemon)"
 )]
 struct Cli {
-    /// OpenAI API key (defaults to `OPENAI_API_KEY` env var or `.env`).
-    #[arg(long, env = "OPENAI_API_KEY", hide_env_values = true, global = true)]
-    api_key: Option<String>,
-
-    /// Model ID on OpenAI or compatible gateway.
-    #[arg(
-        short,
-        long,
-        env = "HARNESS_MODEL",
-        default_value = "gpt-6.2-sol",
-        global = true
-    )]
-    model: String,
-
-    /// OpenAI wire dialect (`openai-responses` for /v1/responses or `openai-chat` for /v1/chat/completions).
-    /// Defaults automatically to `openai-responses` on OpenAI and for reasoning models (`gpt-5+`, `gpt-6+`, `o3`, `o4`, `codex`).
-    #[arg(long, env = "HARNESS_OPENAI_DIALECT", value_enum, global = true)]
-    dialect: Option<CliDialect>,
+    #[command(flatten)]
+    endpoint: EndpointArgs,
 
     /// Optional reasoning effort tier (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`).
     #[arg(long, env = "HARNESS_REASONING_EFFORT", value_enum, global = true)]
     reasoning_effort: Option<CliReasoningEffort>,
-
-    /// Override provider base URL (defaults to `https://api.openai.com/v1`).
-    #[arg(long, env = "OPENAI_BASE_URL", global = true)]
-    base_url: Option<String>,
 
     /// Target workspace directory (defaults to current directory).
     #[arg(short, long, global = true)]
@@ -204,8 +170,10 @@ enum SessionCommands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    load_env_files();
-    let cli = Cli::parse();
+    let project_env = load_env_files();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    let endpoint = || resolve_endpoint(&cli, &matches, &project_env);
     let use_tui = !cli.plain
         && io::stdin().is_terminal()
         && io::stdout().is_terminal()
@@ -235,15 +203,12 @@ async fn main() -> Result<()> {
             Some(Commands::Chat { session }) => session.clone(),
             _ => None,
         };
-        return run_tui(&cli, workspace, db_path, session).await;
+        return run_tui(&cli, endpoint()?, workspace, db_path, session).await;
     }
 
     match (&cli.command, &cli.prompt) {
         (Some(Commands::Tools { json }), _) => {
-            let auth = Arc::new(DynamicBearerAuth::new(None, "OPENAI_API_KEY"));
-            let policy = cli.web.policy()?;
-            let base_url = cli.base_url.as_deref();
-            let reg = cli.web.build_tools(&policy, auth, base_url, &cli.model)?;
+            let reg = cli.web.build_tools(&cli.web.policy()?, &endpoint()?)?;
             let defs = reg.definitions();
             if *json {
                 println!("{}", serde_json::to_string_pretty(&defs)?);
@@ -256,7 +221,7 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         (Some(Commands::Doctor), _) => {
-            run_doctor(&cli, &workspace, &db_path)?;
+            run_doctor(&cli, &endpoint()?, &workspace, &db_path).await?;
             return Ok(());
         }
         (Some(Commands::Sessions { action }), _) => {
@@ -265,15 +230,17 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         (Some(Commands::Serve { bind }), _) => {
-            let (engine, _) = build_live_engine(&cli, &db_path)?;
+            let endpoint = endpoint()?;
+            let (engine, _) = build_live_engine(&cli, &endpoint, &db_path)?;
             let listener = tokio::net::TcpListener::bind(bind).await?;
             println!(
                 "{BOLD}{GREEN}⚡ 4Harness daemon listening on http://{bind}{RESET}\n  \
-                 {DIM}Model:{RESET}     {}\n  \
+                 {DIM}Model:{RESET}     {} ({})\n  \
                  {DIM}Sandbox:{RESET}   {}\n  \
                  {DIM}Workspace:{RESET} {}\n  \
                  {DIM}Store:{RESET}     {}",
-                engine.provider().default_model(),
+                endpoint.model,
+                endpoint.name,
                 engine.sandbox_driver_name(),
                 workspace.display(),
                 db_path.display()
@@ -282,12 +249,13 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         (Some(Commands::Run { prompt, session }), _) => {
-            let (engine, _) = build_live_engine(&cli, &db_path)?;
+            let endpoint = endpoint()?;
+            let (engine, _) = build_live_engine(&cli, &endpoint, &db_path)?;
             let session_id = match session {
                 Some(id) => id.clone(),
                 None => {
                     engine
-                        .create_session(&workspace, Some(&cli.model), None)
+                        .create_session(&workspace, Some(&endpoint.model), None)
                         .await?
                 }
             };
@@ -295,32 +263,35 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         (Some(Commands::Chat { session }), _) => {
-            let (engine, provider) = build_live_engine(&cli, &db_path)?;
+            let endpoint = endpoint()?;
+            let (engine, provider) = build_live_engine(&cli, &endpoint, &db_path)?;
             let session_id = match session {
                 Some(id) => id.clone(),
                 None => {
                     engine
-                        .create_session(&workspace, Some(&cli.model), None)
+                        .create_session(&workspace, Some(&endpoint.model), None)
                         .await?
                 }
             };
-            run_repl(&cli, &engine, &provider, &db_path, &session_id).await?;
+            run_repl(&cli, &endpoint, &engine, &provider, &db_path, &session_id).await?;
             return Ok(());
         }
         (None, Some(direct_prompt)) => {
-            let (engine, _) = build_live_engine(&cli, &db_path)?;
+            let endpoint = endpoint()?;
+            let (engine, _) = build_live_engine(&cli, &endpoint, &db_path)?;
             let session_id = engine
-                .create_session(&workspace, Some(&cli.model), None)
+                .create_session(&workspace, Some(&endpoint.model), None)
                 .await?;
             execute_interactive_turn(&engine, &session_id, direct_prompt, cli.yes).await?;
             return Ok(());
         }
         (None, None) => {
-            let (engine, provider) = build_live_engine(&cli, &db_path)?;
+            let endpoint = endpoint()?;
+            let (engine, provider) = build_live_engine(&cli, &endpoint, &db_path)?;
             let session_id = engine
-                .create_session(&workspace, Some(&cli.model), None)
+                .create_session(&workspace, Some(&endpoint.model), None)
                 .await?;
-            run_repl(&cli, &engine, &provider, &db_path, &session_id).await?;
+            run_repl(&cli, &endpoint, &engine, &provider, &db_path, &session_id).await?;
             return Ok(());
         }
     }
@@ -343,14 +314,17 @@ fn global_config_dir() -> Option<PathBuf> {
 /// Load `.env` files without overriding variables already set in the shell.
 /// Precedence: shell env > project `.env` (cwd or ancestors) > global `~/.config/harness/.env`.
 /// The global file lets an installed `4harness` binary run from any directory.
-/// Network policy and the API base URL are never read from a project; see `web::operator_only`.
-fn load_env_files() {
+/// Network policy and the choice of model server are never read from a project; see `web::operator_only`.
+/// Returns the names of the variables that a project set.
+fn load_env_files() -> Vec<String> {
+    let mut from_project = Vec::new();
     if let Ok(vars) = dotenvy::dotenv_iter() {
         for (key, value) in vars.map_while(Result::ok) {
             if web::operator_only(&key) {
                 eprintln!("{YELLOW}Ignoring {key} from the project .env; set it in your shell or global config{RESET}");
             } else if std::env::var_os(&key).is_none() {
                 std::env::set_var(&key, value);
+                from_project.push(key);
             }
         }
     }
@@ -359,6 +333,7 @@ fn load_env_files() {
             let _ = dotenvy::from_path(&global);
         }
     }
+    from_project
 }
 
 fn resolve_workspace(explicit: Option<&Path>) -> Result<PathBuf> {
@@ -369,31 +344,18 @@ fn resolve_workspace(explicit: Option<&Path>) -> Result<PathBuf> {
     Ok(std::fs::canonicalize(&raw).unwrap_or(raw))
 }
 
-fn resolve_dialect(cli: &Cli) -> OpenAiDialectKind {
-    if let Some(d) = cli.dialect {
-        return d.into();
-    }
-    let env_base = std::env::var("OPENAI_BASE_URL").ok();
-    let base_url = cli.base_url.as_deref().or(env_base.as_deref());
-    OpenAiDialectKind::auto_for_endpoint(&cli.model, base_url)
+fn resolve_endpoint(cli: &Cli, matches: &ArgMatches, project_env: &[String]) -> Result<Endpoint> {
+    let config_dir = global_config_dir();
+    cli.endpoint
+        .resolve(matches, config_dir.as_deref(), project_env)
 }
 
 type LiveEngine = (Arc<HarnessEngine>, Arc<ComposedHttpProvider>);
 
-fn build_live_engine(cli: &Cli, db_path: &Path) -> Result<LiveEngine> {
-    let dialect = resolve_dialect(cli);
-    let provider = Arc::new(match &cli.api_key {
-        Some(key) => {
-            ComposedHttpProvider::openai_from_key(key, &cli.model, dialect, cli.base_url.clone())?
-        }
-        None => ComposedHttpProvider::openai_from_env(&cli.model, dialect, cli.base_url.clone())?,
-    });
-
-    let auth = Arc::new(DynamicBearerAuth::new(
-        cli.api_key.clone(),
-        "OPENAI_API_KEY",
-    ));
-    let engine = assemble_engine(cli, db_path, provider.clone(), auth)?;
+fn build_live_engine(cli: &Cli, endpoint: &Endpoint, db_path: &Path) -> Result<LiveEngine> {
+    endpoint.require_key()?;
+    let provider = Arc::new(endpoint.provider()?);
+    let engine = assemble_engine(cli, endpoint, db_path, provider.clone())?;
     Ok((engine, provider))
 }
 
@@ -408,17 +370,15 @@ fn bash_network(cli: &Cli) -> NetworkAccess {
 
 fn assemble_engine(
     cli: &Cli,
+    endpoint: &Endpoint,
     db_path: &Path,
     provider: Arc<dyn ModelProvider>,
-    auth: Arc<dyn AuthStrategy>,
 ) -> Result<Arc<HarnessEngine>> {
     let store = Arc::new(SqliteEventStore::open(db_path)?);
     let sandbox = select_sandbox(cli.sandbox.into());
     let bash_network = bash_network(cli);
     let web_policy = cli.web.policy()?;
-    let tools = cli
-        .web
-        .build_tools(&web_policy, auth, cli.base_url.as_deref(), &cli.model)?;
+    let tools = cli.web.build_tools(&web_policy, endpoint)?;
     let policy = EnterprisePolicyEngine::new(PolicyConfig {
         bash_network,
         bash_network_enforced: sandbox.enforces_network_isolation(),
@@ -447,40 +407,30 @@ fn assemble_engine(
 /// Launch the terminal UI. It starts without an API key; `/key` can supply one.
 async fn run_tui(
     cli: &Cli,
+    endpoint: Endpoint,
     workspace: PathBuf,
     db_path: PathBuf,
     session: Option<String>,
 ) -> Result<()> {
-    let auth = Arc::new(DynamicBearerAuth::new(
-        cli.api_key.clone(),
-        "OPENAI_API_KEY",
-    ));
-    let provider = Arc::new(ComposedHttpProvider::openai_dynamic(
-        auth.clone(),
-        &cli.model,
-        resolve_dialect(cli),
-        cli.base_url.clone(),
-    )?);
-    let engine = assemble_engine(cli, &db_path, provider.clone(), auth.clone())?;
+    let provider = Arc::new(endpoint.provider()?);
+    let engine = assemble_engine(cli, &endpoint, &db_path, provider.clone())?;
     let resumed = session.is_some();
     let session_id = match session {
         Some(id) => id,
         None => {
             engine
-                .create_session(&workspace, Some(&cli.model), None)
+                .create_session(&workspace, Some(&endpoint.model), None)
                 .await?
         }
     };
     tui::run(tui::TuiOptions {
         engine,
         provider,
-        auth,
+        endpoint,
         session_id,
         resumed,
         workspace,
         db_path,
-        base_url: cli.base_url.clone(),
-        pinned_dialect: cli.dialect.map(Into::into),
         auto_approve: cli.yes,
     })
     .await
@@ -644,6 +594,7 @@ fn prompt_user_for_approval(approval: &ApprovalRequest, auto_approve: bool) -> R
 
 async fn run_repl(
     cli: &Cli,
+    endpoint: &Endpoint,
     engine: &HarnessEngine,
     provider: &ComposedHttpProvider,
     db_path: &Path,
@@ -652,7 +603,7 @@ async fn run_repl(
     let summary = engine.get_session(session_id).await?;
     let workspace = summary.workspace_root.clone();
     let mut model = summary.model;
-    sync_dialect(cli, provider, &model).await;
+    endpoint.sync_dialect(provider, &model).await;
     println!(
         "{BOLD}⚡ 4Harness v{}{RESET} · model={CYAN}{}{RESET} · sandbox={GREEN}{}{RESET}\n\
          {DIM}Workspace: {} · Session: {session_id}{RESET}\n\
@@ -697,7 +648,7 @@ async fn run_repl(
                 {
                     Ok(()) => {
                         model = choice;
-                        sync_dialect(cli, provider, &model).await;
+                        endpoint.sync_dialect(provider, &model).await;
                         println!("  {GREEN}Model set to {model}{RESET}");
                     }
                     Err(err) => eprintln!("{RED}✗ {err}{RESET}"),
@@ -763,15 +714,6 @@ async fn run_repl(
     Ok(())
 }
 
-/// Keep the wire dialect matched to the model unless the operator pinned one.
-async fn sync_dialect(cli: &Cli, provider: &ComposedHttpProvider, model: &str) {
-    let kind = cli
-        .dialect
-        .map(Into::into)
-        .unwrap_or_else(|| OpenAiDialectKind::auto_for_endpoint(model, cli.base_url.as_deref()));
-    provider.set_dialect_kind(kind).await;
-}
-
 /// Numbered model list for the line REPL. An empty answer keeps the current model.
 async fn prompt_for_model(provider: &ComposedHttpProvider, current: &str) -> Result<String> {
     let models = match provider.list_models().await {
@@ -834,42 +776,54 @@ async fn run_session_command(store: &SqliteEventStore, cmd: &SessionCommands) ->
     Ok(())
 }
 
-fn run_doctor(cli: &Cli, workspace: &Path, db_path: &Path) -> Result<()> {
+async fn run_doctor(
+    cli: &Cli,
+    endpoint: &Endpoint,
+    workspace: &Path,
+    db_path: &Path,
+) -> Result<()> {
     println!("{BOLD}4Harness Environment Doctor{RESET}");
-    let key_opt = cli
-        .api_key
-        .clone()
-        .or_else(|| std::env::var("OPENAI_API_KEY").ok());
-
-    match key_opt {
-        Some(k) if !k.trim().is_empty() => {
-            let trimmed = k.trim();
-            let masked = if trimmed.len() > 10 {
-                format!("{}...{}", &trimmed[..6], &trimmed[trimmed.len() - 4..])
-            } else {
-                "[set]".into()
-            };
-            println!("  {GREEN}✓{RESET} OPENAI_API_KEY:  configured ({masked})");
+    println!(
+        "  {GREEN}✓{RESET} Endpoint:        {} ({})",
+        endpoint.name, endpoint.base_url
+    );
+    match &endpoint.credentials {
+        Credentials::None => println!("  {GREEN}✓{RESET} Credentials:     none needed"),
+        Credentials::Command(program) => {
+            println!("  {GREEN}✓{RESET} Credentials:     tokens from `{program}`");
         }
-        _ => {
-            println!(
-                "  {YELLOW}!{RESET} OPENAI_API_KEY:  not set (export OPENAI_API_KEY=sk-..., create `.env`, or add it to {})",
+        Credentials::Key(key) => match key.masked_token() {
+            Some(masked) => println!(
+                "  {GREEN}✓{RESET} Credentials:     {} configured ({masked})",
+                key.env_var()
+            ),
+            None => println!(
+                "  {YELLOW}!{RESET} Credentials:     {} not set (export it, create `.env`, or add it to {})",
+                key.env_var(),
                 global_config_dir()
                     .map(|d| d.join(".env").display().to_string())
                     .unwrap_or_else(|| "~/.config/harness/.env".into())
-            );
-        }
+            ),
+        },
+    }
+    if endpoint.sends_credentials_in_clear() {
+        println!("  {YELLOW}!{RESET} Encryption:      credentials and prompts cross the network over plain http");
     }
 
-    let dialect = resolve_dialect(cli);
     let effort_label = cli
         .reasoning_effort
         .map(|e| format!(", reasoning_effort={}", ReasoningEffort::from(e).as_str()))
         .unwrap_or_default();
     println!(
-        "  {GREEN}✓{RESET} Model & Dialect: {} ({dialect:?}{effort_label})",
-        cli.model
+        "  {GREEN}✓{RESET} Model & Dialect: {} ({:?}{effort_label})",
+        endpoint.model,
+        endpoint.dialect_for(&endpoint.model)
     );
+    // Private servers fail in more ways than a missing key: DNS, VPN, certificates, tokens.
+    if !endpoint.is_builtin() {
+        let (mark, status) = check_connection(endpoint).await;
+        println!("  {mark}{RESET} Connection:      {status}");
+    }
     println!(
         "  {GREEN}✓{RESET} macOS Seatbelt:  {}",
         if SeatbeltSandbox::is_supported() {
@@ -891,9 +845,49 @@ fn run_doctor(cli: &Cli, workspace: &Path, db_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Asks the server for its models, which is free and needs the same access as a prompt.
+async fn check_connection(endpoint: &Endpoint) -> (String, String) {
+    let models = match endpoint.provider() {
+        Ok(provider) => provider.list_models().await,
+        Err(err) => return (format!("{RED}✗"), format!("{err:#}")),
+    };
+    match models {
+        Ok(models) if models.contains(&endpoint.model) => {
+            (format!("{GREEN}✓"), "reachable, model available".into())
+        }
+        Ok(_) => (
+            format!("{YELLOW}!"),
+            format!(
+                "reachable, but `{}` is not in its model list",
+                endpoint.model
+            ),
+        ),
+        // Bedrock's runtime and Vertex have no model list.
+        Err(ProviderError::Api {
+            status: 404 | 405, ..
+        }) => (
+            format!("{YELLOW}!"),
+            "reachable, but it has no model list, so the model and credentials were not checked"
+                .into(),
+        ),
+        Err(err) => {
+            // reqwest reports the useful part, such as a bad certificate, as the source.
+            let err = anyhow::Error::new(err);
+            (format!("{RED}✗"), format!("{err:#}"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harness_providers::OpenAiDialectKind;
+
+    fn endpoint(args: &[&str]) -> Endpoint {
+        let matches = Cli::command().try_get_matches_from(args).unwrap();
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        cli.endpoint.resolve(&matches, None, &[]).unwrap()
+    }
 
     #[test]
     fn bash_network_is_gated_by_default_and_off_for_the_daemon() {
@@ -908,10 +902,8 @@ mod tests {
     fn web_flags_control_which_tools_exist() {
         let tools = |args: &[&str]| {
             let cli = Cli::try_parse_from(args).unwrap();
-            let auth = Arc::new(DynamicBearerAuth::new(None, "OPENAI_API_KEY"));
             let policy = cli.web.policy().unwrap();
-            let base_url = cli.base_url.as_deref();
-            let reg = cli.web.build_tools(&policy, auth, base_url, "m").unwrap();
+            let reg = cli.web.build_tools(&policy, &endpoint(args)).unwrap();
             (
                 reg.get("web_fetch").is_some(),
                 reg.get("web_search").is_some(),
@@ -936,6 +928,10 @@ mod tests {
             "HARNESS_BASH_NETWORK",
             "HARNESS_HOME",
             "OPENAI_BASE_URL",
+            "HARNESS_ENDPOINT",
+            "HARNESS_CONFIG",
+            "HTTPS_PROXY",
+            "all_proxy",
         ] {
             assert!(web::operator_only(key), "{key}");
         }
@@ -945,24 +941,31 @@ mod tests {
 
     #[test]
     fn default_cli_uses_responses_dialect_for_gpt_6_models() {
-        let cli = Cli::try_parse_from(["harness"]).unwrap();
-        assert_eq!(cli.model, "gpt-6.2-sol");
-        assert_eq!(resolve_dialect(&cli), OpenAiDialectKind::OpenaiResponses);
+        let endpoint = endpoint(&["harness", "--model", "gpt-6.2-sol"]);
+        assert!(endpoint.is_builtin());
+        assert_eq!(
+            endpoint.dialect_for(&endpoint.model),
+            OpenAiDialectKind::OpenaiResponses
+        );
     }
 
     #[test]
     fn cli_parses_reasoning_effort_and_explicit_dialect() {
-        let cli = Cli::try_parse_from([
+        let args = [
             "harness",
             "--model",
             "gpt-6.2-sol",
             "--reasoning-effort",
             "high",
             "--dialect",
-            "openai-responses",
-        ])
-        .unwrap();
-        assert_eq!(resolve_dialect(&cli), OpenAiDialectKind::OpenaiResponses);
+            "openai-chat",
+        ];
+        let cli = Cli::try_parse_from(args).unwrap();
+        let endpoint = endpoint(&args);
+        assert_eq!(
+            endpoint.dialect_for(&endpoint.model),
+            OpenAiDialectKind::OpenaiChat
+        );
         assert_eq!(
             cli.reasoning_effort.map(ReasoningEffort::from),
             Some(ReasoningEffort::High)

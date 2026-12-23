@@ -1,30 +1,69 @@
-# 4Harness Configuration Example
-# Copy to `harness.toml` in your workspace or `~/.harness/config.toml`
+# 4Harness model endpoints.
+#
+# Copy the parts you need to ~/.config/harness/config.toml, then check them with:
+#   4harness --endpoint <name> doctor
+#
+# This file is only read from that directory or from --config, never from a project.
+# OpenAI needs no entry: it is built in as `openai`.
 
-default_profile = "default"
+# Used when --endpoint is not given.
+# default_endpoint = "ollama"
 
-[profiles.default]
-endpoint = "openai"
-model = "gpt-6.2-sol"
-dialect = "openai-responses" # "openai-responses" (/v1/responses, required for reasoning + tools) or "openai-chat" (/v1/chat/completions)
-# reasoning_effort = "medium" # Optional: "none", "minimal", "low", "medium", "high", or "xhigh"
-max_turns = 25
+# --- Self-hosted ------------------------------------------------------------
 
-[endpoints.openai]
-base_url = "https://api.openai.com/v1"
-auth = { type = "bearer_env", env = "OPENAI_API_KEY" }
+[endpoints.ollama]
+base_url = "http://localhost:11434/v1"
+model = "qwen3-coder"
+# Loading a large model can take minutes before the first token. Default: 120.
+read_timeout_secs = 600
 
-# Example Azure OpenAI endpoint (ready out of the box):
-# [endpoints.azure_corp]
-# base_url = "https://your-resource.openai.azure.com/openai/deployments/your-deployment"
-# api_version = "2025-01-01-preview"
-# auth = { type = "header_env", header = "api-key", env = "AZURE_OPENAI_API_KEY" }
+# Start vLLM with --enable-auto-tool-choice and the --tool-call-parser for your model.
+[endpoints.vllm]
+base_url = "https://llm.corp.example/v1"
+model = "openai/gpt-oss-120b"
+auth = { type = "bearer_env", env = "VLLM_API_KEY" }
+# For servers behind a private certificate authority or mutual TLS. Relative paths start
+# from this file's directory.
+# ca_file = "corp-ca.pem"
+# client_cert_file = "client.pem"
+# client_key_file = "client-key.pem"
 
-[sandbox]
-mode = "auto" # "auto" (macOS Seatbelt / Linux bwrap / scoped fallback), "seatbelt", or "scoped"
-bash_network = "ask" # "allow", "ask" (approve each command that requests it), or "deny"
-command_timeout_secs = 60
+# --- Private cloud ----------------------------------------------------------
 
-[policy]
-redact_secrets = true
-require_approval_for_destructive_bash = true
+# Azure OpenAI with an API key. `model` is your deployment name.
+[endpoints.azure]
+base_url = "https://YOUR-RESOURCE.openai.azure.com/openai/v1"
+model = "your-deployment"
+dialect = "openai-responses" # or "openai-chat" for models without the Responses API
+auth = { type = "header_env", header = "api-key", env = "AZURE_OPENAI_API_KEY" }
+
+# Azure OpenAI with Entra ID instead of a key. Run `az login` first.
+[endpoints.azure-entra]
+base_url = "https://YOUR-RESOURCE.openai.azure.com/openai/v1"
+model = "your-deployment"
+dialect = "openai-responses"
+
+[endpoints.azure-entra.auth]
+type = "command"
+command = ["az", "account", "get-access-token", "--scope", "https://ai.azure.com/.default", "--query", "accessToken", "--output", "tsv"]
+# How long a token is reused. Default: 300.
+# ttl_secs = 300
+
+# Amazon Bedrock with a Bedrock API key.
+[endpoints.bedrock]
+base_url = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+model = "openai.gpt-oss-120b-1:0"
+dialect = "openai-chat"
+auth = { type = "bearer_env", env = "AWS_BEARER_TOKEN_BEDROCK" }
+
+# Google Vertex AI. Run `gcloud auth application-default login` first.
+[endpoints.vertex]
+base_url = "https://aiplatform.googleapis.com/v1/projects/YOUR-PROJECT/locations/global/endpoints/openapi"
+model = "google/gemini-3.8-flash"
+auth = { type = "command", command = ["gcloud", "auth", "application-default", "print-access-token"] }
+
+# A corporate gateway whose token is mounted as a file, for example in Kubernetes.
+# [endpoints.gateway]
+# base_url = "https://ai-gateway.corp.example/v1"
+# model = "default"
+# auth = { type = "command", command = ["cat", "/var/run/secrets/llm/token"] }

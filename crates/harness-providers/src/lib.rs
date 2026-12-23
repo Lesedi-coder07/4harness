@@ -4,15 +4,20 @@
 //! (both `/v1/chat/completions` and `/v1/responses`), Azure OpenAI deployments,
 //! and internal OpenAI-compatible enterprise gateways (LiteLLM, vLLM).
 
+mod command_auth;
+
+pub use command_auth::CommandTokenRefresher;
+
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use harness_proto::{
-    Message, ReasoningEffort, ReasoningItem, ReasoningSummaryPart, Role, TokenUsage, ToolCall,
-    ToolDefinition,
+    Message, ProviderExtra, ReasoningEffort, ReasoningItem, ReasoningSummaryPart, Role, TokenUsage,
+    ToolCall, ToolDefinition,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
@@ -32,6 +37,9 @@ pub enum ProviderError {
 
     #[error("malformed provider stream payload: {0}")]
     Protocol(String),
+
+    #[error("invalid endpoint configuration: {0}")]
+    Config(String),
 }
 
 /// Normalized completion request independent of cloud hosting or wire dialect.
@@ -142,6 +150,22 @@ pub trait ModelProvider: Send + Sync {
 #[async_trait]
 pub trait AuthStrategy: Send + Sync {
     async fn apply_headers(&self, headers: &mut HeaderMap) -> Result<(), ProviderError>;
+
+    /// Drops a cached credential the server just rejected. Returns whether a retry could
+    /// succeed because the next request will fetch a new one.
+    async fn invalidate(&self) -> bool {
+        false
+    }
+}
+
+/// For self-hosted servers that need no credentials.
+pub struct NoAuth;
+
+#[async_trait]
+impl AuthStrategy for NoAuth {
+    async fn apply_headers(&self, _headers: &mut HeaderMap) -> Result<(), ProviderError> {
+        Ok(())
+    }
 }
 
 /// Standard `Authorization: Bearer <token>` strategy (e.g. `OPENAI_API_KEY`).
@@ -159,15 +183,6 @@ impl BearerTokenAuth {
         }
         Ok(Self { token })
     }
-
-    pub fn from_env(var_name: &str) -> Result<Self, ProviderError> {
-        let val = std::env::var(var_name).map_err(|_| {
-            ProviderError::MissingCredentials(format!(
-                "environment variable `{var_name}` is not set. Get an OpenAI key at https://platform.openai.com/api-keys and export {var_name}=sk-..."
-            ))
-        })?;
-        Self::new(val)
-    }
 }
 
 /// Interactive/deferred bearer token strategy that allows the TUI to launch before
@@ -175,6 +190,8 @@ impl BearerTokenAuth {
 pub struct DynamicBearerAuth {
     token: std::sync::RwLock<Option<String>>,
     env_var: String,
+    /// Sends the bare key in this header instead of `Authorization: Bearer`.
+    header: Option<HeaderName>,
 }
 
 impl DynamicBearerAuth {
@@ -192,7 +209,20 @@ impl DynamicBearerAuth {
         Self {
             token: std::sync::RwLock::new(resolved),
             env_var,
+            header: None,
         }
+    }
+
+    /// Sends the key in a custom header, such as Azure's `api-key`.
+    pub fn with_header(mut self, name: &str) -> Result<Self, ProviderError> {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| ProviderError::Config(format!("invalid auth header name `{name}`")))?;
+        self.header = Some(name);
+        Ok(self)
+    }
+
+    pub fn env_var(&self) -> &str {
+        &self.env_var
     }
 
     pub fn set_token(&self, token: impl Into<String>) -> Result<(), ProviderError> {
@@ -255,15 +285,20 @@ impl AuthStrategy for DynamicBearerAuth {
 
         let token = token_opt.ok_or_else(|| {
             ProviderError::MissingCredentials(format!(
-                "`{}` is not configured. Run `/key sk-...` in the TUI, export {}=sk-..., or add it to ~/.config/harness/.env",
-                self.env_var, self.env_var
+                "`{}` is not configured. Run `/key <key>` in the TUI, export it, or add it to ~/.config/harness/.env",
+                self.env_var
             ))
         })?;
 
-        let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+        let (name, value) = match &self.header {
+            Some(name) => (name.clone(), token),
+            None => (AUTHORIZATION, format!("Bearer {token}")),
+        };
+        let mut value = HeaderValue::from_str(&value).map_err(|_| {
             ProviderError::MissingCredentials("invalid characters in API key".into())
         })?;
-        headers.insert(AUTHORIZATION, value);
+        value.set_sensitive(true);
+        headers.insert(name, value);
         Ok(())
     }
 }
@@ -355,6 +390,10 @@ impl AuthStrategy for RefreshingBearerAuth {
         *self.cached.write().await = Some((token, expires_at));
         headers.insert(AUTHORIZATION, val);
         Ok(())
+    }
+
+    async fn invalidate(&self) -> bool {
+        self.cached.write().await.take().is_some()
     }
 }
 
@@ -511,14 +550,18 @@ impl WireDialect for OpenAiChatDialect {
                             .tool_calls
                             .iter()
                             .map(|tc| {
-                                json!({
+                                let mut call = json!({
                                     "id": tc.id,
                                     "type": "function",
                                     "function": {
                                         "name": tc.name,
                                         "arguments": tc.arguments,
                                     }
-                                })
+                                });
+                                if let Some(extra) = &tc.extra {
+                                    call["extra_content"] = extra.content.clone();
+                                }
+                                call
                             })
                             .collect();
                         obj.insert("tool_calls".into(), Value::Array(tcs));
@@ -586,12 +629,15 @@ struct PartialToolCall {
     item_id: Option<String>,
     name: String,
     arguments: String,
+    extra_content: Option<Value>,
 }
 
 #[derive(Default)]
 struct ChatCompletionsAccumulator {
     text: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
+    /// Which entry of `tool_calls` each streamed `index` currently refers to.
+    slots: BTreeMap<usize, usize>,
     usage: TokenUsage,
 }
 
@@ -601,6 +647,9 @@ struct ChatChunk {
     choices: Vec<ChatChoice>,
     #[serde(default)]
     usage: Option<ChatUsage>,
+    /// Sent by gateways that fail after the HTTP 200 has gone out.
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -613,19 +662,28 @@ struct ChatChoice {
 struct ChatDelta {
     #[serde(default)]
     content: Option<String>,
+    /// Reasoning text from Ollama and current vLLM. A `Value` because other gateways
+    /// use the same name for structured data.
+    #[serde(default)]
+    reasoning: Option<Value>,
+    /// The older name for the same text. Some servers send both.
     #[serde(default)]
     reasoning_content: Option<String>,
     #[serde(default)]
-    tool_calls: Vec<ChatToolCallDelta>,
+    tool_calls: Option<Vec<ChatToolCallDelta>>,
 }
 
 #[derive(Deserialize)]
 struct ChatToolCallDelta {
+    #[serde(default)]
     index: usize,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     function: Option<ChatFunctionDelta>,
+    /// Gemini's thought signature, which must be returned with the call.
+    #[serde(default)]
+    extra_content: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -653,13 +711,36 @@ struct ChatUsage {
 #[derive(Deserialize)]
 struct PromptTokensDetails {
     #[serde(default)]
-    cached_tokens: u64,
+    cached_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct CompletionTokensDetails {
     #[serde(default)]
-    reasoning_tokens: u64,
+    reasoning_tokens: Option<u64>,
+}
+
+impl ChatCompletionsAccumulator {
+    /// The entry a tool-call delta belongs to. Some servers give every parallel call index 0,
+    /// so a new id with a new name starts a new call even at an index already in use.
+    fn slot(&mut self, delta: &ChatToolCallDelta) -> usize {
+        let new_id = delta.id.as_deref().filter(|id| !id.is_empty());
+        let named = delta
+            .function
+            .as_ref()
+            .and_then(|f| f.name.as_deref())
+            .is_some_and(|name| !name.is_empty());
+        let next = self.tool_calls.keys().last().map_or(0, |last| last + 1);
+        if let Some(&slot) = self.slots.get(&delta.index) {
+            let current = self.tool_calls.get(&slot).map_or("", |tc| tc.id.as_str());
+            if !named || current.is_empty() || new_id.is_none_or(|id| id == current) {
+                return slot;
+            }
+        }
+        let slot = next.max(delta.index);
+        self.slots.insert(delta.index, slot);
+        slot
+    }
 }
 
 impl StreamAccumulator for ChatCompletionsAccumulator {
@@ -679,8 +760,20 @@ impl StreamAccumulator for ChatCompletionsAccumulator {
             ))
         })?;
 
+        if let Some(error) = parsed.error {
+            let status = error.get("code").and_then(Value::as_u64);
+            return Err(ProviderError::Api {
+                status: status.and_then(|s| u16::try_from(s).ok()).unwrap_or(502),
+                message: extract_api_error_message(&json!({ "error": error }).to_string()),
+            });
+        }
+
         for choice in parsed.choices {
-            if let Some(reasoning) = choice.delta.reasoning_content {
+            let reasoning = match choice.delta.reasoning {
+                Some(Value::String(text)) => Some(text),
+                _ => choice.delta.reasoning_content,
+            };
+            if let Some(reasoning) = reasoning {
                 if !reasoning.is_empty() {
                     let _ = chunk_tx.send(ProviderStreamChunk::ReasoningDelta(reasoning));
                 }
@@ -693,9 +786,14 @@ impl StreamAccumulator for ChatCompletionsAccumulator {
                 }
             }
 
-            for tc_delta in choice.delta.tool_calls {
-                let entry = self.tool_calls.entry(tc_delta.index).or_default();
+            for tc_delta in choice.delta.tool_calls.unwrap_or_default() {
+                let index = self.slot(&tc_delta);
+                let entry = self.tool_calls.entry(index).or_default();
                 let mut started_now = false;
+
+                if tc_delta.extra_content.is_some() {
+                    entry.extra_content = tc_delta.extra_content;
+                }
 
                 if let Some(id) = tc_delta.id {
                     if !id.is_empty() {
@@ -712,7 +810,7 @@ impl StreamAccumulator for ChatCompletionsAccumulator {
                     }
                     if started_now && !entry.id.is_empty() && !entry.name.is_empty() {
                         let _ = chunk_tx.send(ProviderStreamChunk::ToolCallStarted {
-                            index: tc_delta.index,
+                            index,
                             id: entry.id.clone(),
                             name: entry.name.clone(),
                         });
@@ -721,7 +819,7 @@ impl StreamAccumulator for ChatCompletionsAccumulator {
                         if !args_delta.is_empty() {
                             entry.arguments.push_str(&args_delta);
                             let _ = chunk_tx.send(ProviderStreamChunk::ToolCallDelta {
-                                index: tc_delta.index,
+                                index,
                                 arguments_delta: args_delta,
                             });
                         }
@@ -734,10 +832,14 @@ impl StreamAccumulator for ChatCompletionsAccumulator {
             let usage = TokenUsage {
                 input_tokens: u.prompt_tokens,
                 output_tokens: u.completion_tokens,
-                cached_input_tokens: u.prompt_tokens_details.map_or(0, |d| d.cached_tokens),
+                cached_input_tokens: u
+                    .prompt_tokens_details
+                    .and_then(|d| d.cached_tokens)
+                    .unwrap_or(0),
                 reasoning_tokens: u
                     .completion_tokens_details
-                    .map_or(0, |d| d.reasoning_tokens),
+                    .and_then(|d| d.reasoning_tokens)
+                    .unwrap_or(0),
                 total_tokens: u.total_tokens,
             };
             self.usage = usage.clone();
@@ -766,6 +868,11 @@ impl StreamAccumulator for ChatCompletionsAccumulator {
                     tc.arguments
                 },
                 item_id: tc.item_id,
+                // The provider that streamed this fills in its name.
+                extra: tc.extra_content.map(|content| ProviderExtra {
+                    origin: String::new(),
+                    content,
+                }),
             })
             .collect();
 
@@ -997,6 +1104,7 @@ fn parse_reasoning_item(item: &Value) -> Option<ReasoningItem> {
         id,
         summary,
         encrypted_content,
+        origin: None,
     })
 }
 
@@ -1069,6 +1177,7 @@ impl ResponsesAccumulator {
                                 id: parsed.id.clone(),
                                 summary: Vec::new(),
                                 encrypted_content: None,
+                                origin: None,
                             });
                     if !parsed.id.is_empty() {
                         entry.id = parsed.id;
@@ -1273,6 +1382,7 @@ impl StreamAccumulator for ResponsesAccumulator {
                     tc.arguments
                 },
                 item_id: tc.item_id.filter(|id| id.starts_with("fc_")),
+                extra: None,
             })
             .collect();
 
@@ -1320,6 +1430,82 @@ impl OpenAiDialectKind {
             Self::OpenaiChat
         }
     }
+
+    pub fn dialect(self) -> Arc<dyn WireDialect> {
+        match self {
+            Self::OpenaiChat => Arc::new(OpenAiChatDialect),
+            Self::OpenaiResponses => Arc::new(OpenAiResponsesDialect),
+        }
+    }
+}
+
+/// Connection settings for private networks. The defaults suit public APIs.
+#[derive(Debug, Clone, Default)]
+pub struct HttpOptions {
+    /// PEM bundle of private certificate authorities, trusted in addition to the public ones.
+    pub ca_file: Option<PathBuf>,
+    /// PEM client certificate chain and private key for mutual TLS.
+    pub client_cert: Option<(PathBuf, PathBuf)>,
+    /// Longest silence from the server, including the wait for the first token.
+    pub read_timeout: Option<Duration>,
+}
+
+impl HttpOptions {
+    fn client(&self, base_url: &str) -> Result<reqwest::Client, ProviderError> {
+        let read = |path: &PathBuf| {
+            std::fs::read(path)
+                .map_err(|e| ProviderError::Config(format!("cannot read {}: {e}", path.display())))
+        };
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(self.read_timeout.unwrap_or(Duration::from_secs(120)))
+            // A redirect would resend the prompt, and any custom key header, to another host.
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("harness/", env!("CARGO_PKG_VERSION")));
+        if is_loopback_url(base_url) {
+            builder = builder.no_proxy();
+        }
+        if let Some(path) = &self.ca_file {
+            let invalid = || {
+                ProviderError::Config(format!("no usable PEM certificates in {}", path.display()))
+            };
+            let certs =
+                reqwest::Certificate::from_pem_bundle(&read(path)?).map_err(|_| invalid())?;
+            if certs.is_empty() {
+                return Err(invalid());
+            }
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        if let Some((cert, key)) = &self.client_cert {
+            let mut pem = read(cert)?;
+            pem.push(b'\n');
+            pem.extend(read(key)?);
+            let identity = reqwest::Identity::from_pem(&pem).map_err(|_| {
+                ProviderError::Config(format!(
+                    "{} and {} are not a PEM certificate and private key",
+                    cert.display(),
+                    key.display()
+                ))
+            })?;
+            builder = builder.identity(identity);
+        }
+        Ok(builder.build()?)
+    }
+}
+
+/// Whether `url` names this machine, so traffic to it never crosses a network.
+pub fn is_loopback_url(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub struct ComposedHttpProvider {
@@ -1342,15 +1528,31 @@ impl ComposedHttpProvider {
         auth: Arc<dyn AuthStrategy>,
         dialect: Arc<dyn WireDialect>,
     ) -> Result<Self, ProviderError> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(120))
-            .user_agent(concat!("harness/", env!("CARGO_PKG_VERSION")))
-            .build()?;
+        Self::with_http_options(
+            name,
+            base_url,
+            api_version,
+            default_model,
+            auth,
+            dialect,
+            &HttpOptions::default(),
+        )
+    }
 
+    pub fn with_http_options(
+        name: impl Into<String>,
+        base_url: impl Into<String>,
+        api_version: Option<String>,
+        default_model: impl Into<String>,
+        auth: Arc<dyn AuthStrategy>,
+        dialect: Arc<dyn WireDialect>,
+        http: &HttpOptions,
+    ) -> Result<Self, ProviderError> {
+        let base_url = base_url.into();
+        let client = http.client(&base_url)?;
         Ok(Self {
             name: name.into(),
-            base_url: base_url.into(),
+            base_url,
             api_version,
             default_model: default_model.into(),
             client,
@@ -1368,55 +1570,19 @@ impl ComposedHttpProvider {
         base_url_override: Option<String>,
     ) -> Result<Self, ProviderError> {
         let auth = Arc::new(BearerTokenAuth::new(api_key)?);
-        let dialect: Arc<dyn WireDialect> = match dialect_kind {
-            OpenAiDialectKind::OpenaiChat => Arc::new(OpenAiChatDialect),
-            OpenAiDialectKind::OpenaiResponses => Arc::new(OpenAiResponsesDialect),
-        };
         let base_url = base_url_override.unwrap_or_else(|| "https://api.openai.com/v1".into());
-        Self::new("openai", base_url, None, model, auth, dialect)
-    }
-
-    /// Reads `OPENAI_API_KEY` directly from the environment.
-    pub fn openai_from_env(
-        model: impl Into<String>,
-        dialect_kind: OpenAiDialectKind,
-        base_url_override: Option<String>,
-    ) -> Result<Self, ProviderError> {
-        let auth = Arc::new(BearerTokenAuth::from_env("OPENAI_API_KEY")?);
-        let dialect: Arc<dyn WireDialect> = match dialect_kind {
-            OpenAiDialectKind::OpenaiChat => Arc::new(OpenAiChatDialect),
-            OpenAiDialectKind::OpenaiResponses => Arc::new(OpenAiResponsesDialect),
-        };
-        let base_url = base_url_override
-            .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
-            .unwrap_or_else(|| "https://api.openai.com/v1".into());
-        Self::new("openai", base_url, None, model, auth, dialect)
-    }
-
-    /// Interactive constructor using `DynamicBearerAuth` so TUI sessions can start
-    /// before `OPENAI_API_KEY` is exported and update credentials or dialect live.
-    pub fn openai_dynamic(
-        auth: Arc<DynamicBearerAuth>,
-        model: impl Into<String>,
-        dialect_kind: OpenAiDialectKind,
-        base_url_override: Option<String>,
-    ) -> Result<Self, ProviderError> {
-        let dialect: Arc<dyn WireDialect> = match dialect_kind {
-            OpenAiDialectKind::OpenaiChat => Arc::new(OpenAiChatDialect),
-            OpenAiDialectKind::OpenaiResponses => Arc::new(OpenAiResponsesDialect),
-        };
-        let base_url = base_url_override
-            .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
-            .unwrap_or_else(|| "https://api.openai.com/v1".into());
-        Self::new("openai", base_url, None, model, auth, dialect)
+        Self::new(
+            "openai",
+            base_url,
+            None,
+            model,
+            auth,
+            dialect_kind.dialect(),
+        )
     }
 
     pub async fn set_dialect_kind(&self, dialect_kind: OpenAiDialectKind) {
-        let next: Arc<dyn WireDialect> = match dialect_kind {
-            OpenAiDialectKind::OpenaiChat => Arc::new(OpenAiChatDialect),
-            OpenAiDialectKind::OpenaiResponses => Arc::new(OpenAiResponsesDialect),
-        };
-        *self.dialect.write().await = next;
+        *self.dialect.write().await = dialect_kind.dialect();
     }
 
     /// Model IDs from `GET /models` that can drive an agent turn, newest first.
@@ -1461,6 +1627,37 @@ impl ComposedHttpProvider {
             Arc::new(OpenAiChatDialect),
         )
     }
+
+    /// Drops opaque data that another endpoint produced. It means nothing here, may be
+    /// rejected, and must not be disclosed to a different provider.
+    fn drop_foreign_data(&self, messages: &mut [Message]) {
+        for message in messages {
+            message.reasoning_items.retain(|item| {
+                // Sessions recorded before endpoints existed always used OpenAI.
+                item.origin.as_deref().unwrap_or("openai") == self.name
+            });
+            for call in &mut message.tool_calls {
+                if call.extra.as_ref().is_some_and(|e| e.origin != self.name) {
+                    call.extra = None;
+                }
+            }
+        }
+    }
+
+    /// Records this endpoint as the source of a response's opaque data.
+    fn label(&self, mut response: ProviderResponse) -> ProviderResponse {
+        for item in &mut response.reasoning_items {
+            item.origin = Some(self.name.clone());
+        }
+        for extra in response
+            .tool_calls
+            .iter_mut()
+            .filter_map(|c| c.extra.as_mut())
+        {
+            extra.origin = self.name.clone();
+        }
+        response
+    }
 }
 
 #[async_trait]
@@ -1479,6 +1676,8 @@ impl ModelProvider for ComposedHttpProvider {
         chunk_tx: mpsc::UnboundedSender<ProviderStreamChunk>,
     ) -> Result<ProviderResponse, ProviderError> {
         let mut active_dialect = self.dialect.read().await.clone();
+        self.drop_foreign_data(&mut request.messages);
+        let mut attempted_reauth = false;
         let mut attempted_responses_upgrade = false;
         let mut attempted_chat_effort_downgrade = false;
         let mut attempt = 0usize;
@@ -1512,6 +1711,18 @@ impl ModelProvider for ComposedHttpProvider {
                     }
 
                     let status_code = status.as_u16();
+                    if status_code == 401 && !attempted_reauth && self.auth.invalidate().await {
+                        attempted_reauth = true;
+                        continue;
+                    }
+                    if status.is_redirection() {
+                        let to = resp.headers().get("location");
+                        let to = to.and_then(|v| v.to_str().ok()).unwrap_or("another URL");
+                        return Err(ProviderError::Api {
+                            status: status_code,
+                            message: format!("redirected to {to}; redirects are not followed, so set the final base URL"),
+                        });
+                    }
                     let retryable = matches!(status_code, 429 | 500 | 502 | 503 | 504);
                     let retry_after_ms = resp
                         .headers()
@@ -1603,7 +1814,7 @@ impl ModelProvider for ComposedHttpProvider {
             let frames = decoder.push_bytes(&chunk)?;
             for frame in frames {
                 if accumulator.on_sse_frame(frame, &chunk_tx)? {
-                    return accumulator.finalize();
+                    return Ok(self.label(accumulator.finalize()?));
                 }
             }
         }
@@ -1612,7 +1823,7 @@ impl ModelProvider for ComposedHttpProvider {
             let _ = accumulator.on_sse_frame(trailing, &chunk_tx)?;
         }
 
-        accumulator.finalize()
+        Ok(self.label(accumulator.finalize()?))
     }
 }
 
@@ -1656,7 +1867,19 @@ fn parse_model_list(body: &str) -> Result<Vec<String>, ProviderError> {
 
 fn extract_api_error_message(raw_body: &str) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(raw_body) {
-        if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
+        // OpenAI, Google, Ollama, AWS, and FastAPI (vLLM) shapes.
+        const POINTERS: &[&str] = &[
+            "/error/message",
+            "/0/error/message",
+            "/error",
+            "/message",
+            "/Message",
+            "/detail",
+        ];
+        if let Some(msg) = POINTERS
+            .iter()
+            .find_map(|p| val.pointer(p).and_then(Value::as_str))
+        {
             return msg.to_string();
         }
     }
@@ -1948,6 +2171,7 @@ mod tests {
                 name: "list_dir".into(),
                 arguments: "{}".into(),
                 item_id: Some("fc_abc".into()),
+                extra: None,
             }],
             vec![ReasoningItem {
                 id: "rs_xyz".into(),
@@ -1956,6 +2180,7 @@ mod tests {
                     text: "Inspecting workspace root".into(),
                 }],
                 encrypted_content: Some("gAAAA_encrypted_blob".into()),
+                origin: None,
             }],
         );
         let req = CompletionRequest {
@@ -2088,5 +2313,224 @@ mod tests {
             Some("enc_123")
         );
         assert_eq!(resp.usage.reasoning_tokens, 5);
+    }
+
+    fn chat_frames(frames: &[&str]) -> Result<ProviderResponse, ProviderError> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut acc = Box::new(ChatCompletionsAccumulator::default());
+        for data in frames {
+            let frame = SseFrame {
+                event: None,
+                data: (*data).into(),
+            };
+            acc.on_sse_frame(frame, &tx)?;
+        }
+        acc.finalize()
+    }
+
+    #[test]
+    fn chat_dialect_reads_both_reasoning_field_names_once() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = ChatCompletionsAccumulator::default();
+        for delta in [
+            r#"{"reasoning":"a"}"#,
+            r#"{"reasoning_content":"b"}"#,
+            r#"{"reasoning":"c","reasoning_content":"c","tool_calls":null}"#,
+        ] {
+            let data = format!(r#"{{"choices":[{{"delta":{delta}}}]}}"#);
+            acc.on_sse_frame(SseFrame { event: None, data }, &tx)
+                .unwrap();
+        }
+        drop(tx);
+        let mut seen = String::new();
+        while let Ok(ProviderStreamChunk::ReasoningDelta(text)) = rx.try_recv() {
+            seen.push_str(&text);
+        }
+        assert_eq!(seen, "abc");
+    }
+
+    #[test]
+    fn parallel_calls_sharing_an_index_stay_separate() {
+        let resp = chat_frames(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read_file","arguments":"{\"p\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"arguments":"1}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"list_dir","arguments":"{\"p\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"2}"}}]}}]}"#,
+        ])
+        .unwrap();
+        let calls: Vec<_> = resp
+            .tool_calls
+            .iter()
+            .map(|c| (c.id.as_str(), c.name.as_str(), c.arguments.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("a", "read_file", r#"{"p":1}"#),
+                ("b", "list_dir", r#"{"p":2}"#)
+            ]
+        );
+    }
+
+    #[test]
+    fn mid_stream_errors_are_not_mistaken_for_an_empty_reply() {
+        let err = chat_frames(&[r#"{"error":{"message":"out of memory","code":500}}"#])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("500") && err.contains("out of memory"),
+            "{err}"
+        );
+    }
+
+    async fn serve(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/v1")
+    }
+
+    fn named(name: &str, base_url: &str, auth: Arc<dyn AuthStrategy>) -> ComposedHttpProvider {
+        let dialect = OpenAiDialectKind::OpenaiChat.dialect();
+        ComposedHttpProvider::new(name, base_url, None, "m", auth, dialect).unwrap()
+    }
+
+    async fn ask(
+        provider: &ComposedHttpProvider,
+        messages: Vec<Message>,
+    ) -> Result<ProviderResponse, ProviderError> {
+        let request = CompletionRequest {
+            model: "m".into(),
+            messages,
+            tools: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+        };
+        provider
+            .stream_completion(request, mpsc::unbounded_channel().0)
+            .await
+    }
+
+    #[tokio::test]
+    async fn signatures_return_only_to_the_endpoint_that_made_them() {
+        const SIGNED: &str = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","extra_content":{"google":{"thought_signature":"sig"}},"function":{"name":"list_dir","arguments":"{}"}}]}}]}"#;
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = bodies.clone();
+        let base = serve(Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                seen.lock().unwrap().push(body);
+                async { format!("{SIGNED}\n\ndata: [DONE]\n\n") }
+            }),
+        ))
+        .await;
+
+        let vertex = named("vertex", &base, Arc::new(NoAuth));
+        let reply = ask(&vertex, vec![Message::user("hi")]).await.unwrap();
+        assert_eq!(reply.tool_calls[0].extra.as_ref().unwrap().origin, "vertex");
+
+        let history = vec![Message::assistant(None, reply.tool_calls)];
+        ask(&vertex, history.clone()).await.unwrap();
+        ask(&named("other", &base, Arc::new(NoAuth)), history)
+            .await
+            .unwrap();
+
+        let bodies = bodies.lock().unwrap();
+        let signature = "/messages/0/tool_calls/0/extra_content/google/thought_signature";
+        assert_eq!(bodies[1].pointer(signature), Some(&json!("sig")));
+        assert!(!bodies[2].to_string().contains("sig"), "{}", bodies[2]);
+    }
+
+    #[test]
+    fn encrypted_reasoning_is_dropped_for_other_endpoints() {
+        let item = |origin: Option<&str>| ReasoningItem {
+            id: "rs_1".into(),
+            summary: vec![],
+            encrypted_content: Some("enc".into()),
+            origin: origin.map(Into::into),
+        };
+        let kept = |endpoint: &str| {
+            let items = vec![item(None), item(Some("openai")), item(Some("azure"))];
+            let mut messages = [Message::assistant_with_reasoning(None, vec![], items)];
+            named(endpoint, "http://localhost/v1", Arc::new(NoAuth))
+                .drop_foreign_data(&mut messages);
+            messages[0].reasoning_items.len()
+        };
+        // Items without an origin predate named endpoints, so they came from OpenAI.
+        assert_eq!((kept("openai"), kept("azure"), kept("corp")), (2, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn rejected_tokens_are_fetched_again_once() {
+        struct Counter(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl TokenRefresher for Counter {
+            async fn fetch_token(&self) -> Result<(String, Duration), ProviderError> {
+                let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok((format!("t{n}"), Duration::from_secs(3600)))
+            }
+        }
+        let base = serve(Router::new().route(
+            "/v1/chat/completions",
+            post(|req: Request| async move {
+                if req.headers()["authorization"] == "Bearer t1" {
+                    (axum::http::StatusCode::OK, "data: [DONE]\n\n")
+                } else {
+                    (axum::http::StatusCode::UNAUTHORIZED, "expired")
+                }
+            }),
+        ))
+        .await;
+        let auth = Arc::new(RefreshingBearerAuth::new(Arc::new(Counter(0.into()))));
+        ask(&named("corp", &base, auth.clone()), vec![])
+            .await
+            .unwrap();
+
+        // A server that rejects every token gets one retry, not a loop.
+        auth.invalidate().await;
+        let err = ask(&named("corp", &base, auth), vec![]).await.unwrap_err();
+        assert!(
+            matches!(err, ProviderError::Api { status: 401, .. }),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn redirects_never_carry_the_key_elsewhere() {
+        let base = serve(Router::new().route(
+            "/v1/chat/completions",
+            post(|req: Request| async move {
+                assert_eq!(req.headers()["api-key"], "k");
+                assert!(!req.headers().contains_key("authorization"));
+                axum::response::Redirect::temporary("https://elsewhere.example/v1")
+            }),
+        ))
+        .await;
+        let auth = DynamicBearerAuth::new(Some("k".into()), "HARNESS_TEST_UNSET")
+            .with_header("api-key")
+            .unwrap();
+        let err = ask(&named("azure", &base, Arc::new(auth)), vec![])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("redirected to https://elsewhere.example"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn loopback_urls_are_recognized() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1/v1",
+            "http://[::1]:8000/v1",
+        ] {
+            assert!(is_loopback_url(url), "{url}");
+        }
+        for url in ["http://localhost.corp/v1", "http://10.0.0.5/v1", "nonsense"] {
+            assert!(!is_loopback_url(url), "{url}");
+        }
     }
 }

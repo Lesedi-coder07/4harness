@@ -75,6 +75,7 @@ impl Default for EngineConfig {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // Built once per turn, so size is irrelevant.
 pub enum TurnOutcome {
     Completed {
         session_id: SessionId,
@@ -733,12 +734,14 @@ mod tests {
                             name: "read_file".into(),
                             arguments: json!({ "path": "config.txt" }).to_string(),
                             item_id: None,
+                            extra: None,
                         },
                         ToolCall {
                             id: "call_list".into(),
                             name: "list_dir".into(),
                             arguments: json!({}).to_string(),
                             item_id: None,
+                            extra: None,
                         },
                     ],
                     reasoning_items: vec![],
@@ -819,6 +822,7 @@ mod tests {
                         name: "bash".into(),
                         arguments: json!({ "command": "rm -rf ./build_cache" }).to_string(),
                         item_id: None,
+                        extra: None,
                     }],
                     reasoning_items: vec![],
                     usage: TokenUsage::default(),
@@ -897,6 +901,7 @@ mod tests {
                     name: name.into(),
                     arguments: arguments.to_string(),
                     item_id: None,
+                    extra: None,
                 }],
                 ..Default::default()
             };
