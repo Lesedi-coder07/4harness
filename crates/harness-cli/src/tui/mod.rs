@@ -24,6 +24,7 @@ use crossterm::{
 };
 use futures_util::StreamExt;
 use harness_core::{EngineError, HarnessEngine, TurnOutcome};
+use harness_policy::CAN_RUN_ANYTHING;
 use harness_proto::{
     ApprovalRequest, PolicyDecision, ReasoningEffort, SessionEvent, TokenUsage, ToolCall,
     ToolResult, ToolSource, TurnStreamEvent,
@@ -1159,8 +1160,15 @@ fn prompt_lead(label: &str) -> [Span; 2] {
     [span(format!("{label:>6}"), BOLD), span(" ┃ ", ACCENT)]
 }
 
+/// What a session-wide grant covers: the tool and the reason it asked. When the reason does not
+/// say what the command does, the grant covers only that exact call.
 fn grant_key(approval: &ApprovalRequest) -> (String, String) {
-    (approval.tool_call.name.clone(), approval.reason.clone())
+    let mut key = approval.reason.clone();
+    if key.contains(CAN_RUN_ANYTHING) {
+        key.push('\n');
+        key.push_str(&approval.tool_call.arguments);
+    }
+    (approval.tool_call.name.clone(), key)
 }
 
 /// Gutter word for a tool, and whether it says enough to omit the tool's name.
@@ -1245,5 +1253,30 @@ mod tests {
     fn slider_bounces_with_one_bead() {
         let beads: Vec<_> = (0..13).map(|f| slider(f).find('●').unwrap() / 3).collect();
         assert_eq!(beads, [0, 1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn a_vague_reason_is_granted_only_for_the_same_command() {
+        let key = |reason: &str, command: &str| {
+            grant_key(&ApprovalRequest {
+                approval_id: "a".into(),
+                session_id: "s".into(),
+                turn_id: "t".into(),
+                tool_call: harness_proto::ToolCall {
+                    id: "c".into(),
+                    name: "bash".into(),
+                    arguments: command.into(),
+                    item_id: None,
+                    extra: None,
+                },
+                reason: reason.into(),
+                remaining_tool_calls: vec![],
+                created_at: chrono::Utc::now(),
+            })
+        };
+        assert_eq!(key("`npm test` is new", "a"), key("`npm test` is new", "b"));
+        let vague = format!("`python3` {CAN_RUN_ANYTHING}");
+        assert_eq!(key(&vague, "a"), key(&vague, "a"));
+        assert_ne!(key(&vague, "a"), key(&vague, "b"));
     }
 }

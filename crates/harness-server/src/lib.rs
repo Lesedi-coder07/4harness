@@ -1,5 +1,8 @@
 //! Headless HTTP + SSE daemon (`4harness serve`) and language-agnostic outbound
 //! remote worker task-queue coordinator.
+//!
+//! Every `/v1` route needs the daemon's bearer token: whoever can call it can run the agent and
+//! approve its actions. There are no CORS headers, so web pages cannot use the API.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -8,8 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,15 +27,16 @@ use harness_proto::{
 use harness_tools::{RawToolOutput, ToolExecutionContext, ToolHandler};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct ServerState {
     pub engine: Arc<HarnessEngine>,
     pub workers: Arc<WorkerCoordinator>,
+    /// Sessions work here or in a directory below it.
     pub default_workspace: PathBuf,
 }
 
@@ -39,6 +44,8 @@ pub struct ServerState {
 pub struct WorkerCoordinator {
     worker_queues: Mutex<HashMap<String, mpsc::UnboundedSender<WorkerTaskAssignment>>>,
     pending_tasks: Mutex<HashMap<String, oneshot::Sender<WorkerTaskCompletion>>>,
+    /// Worker names by ID, so a restarted worker can take over its own tools.
+    names: Mutex<HashMap<String, String>>,
 }
 
 impl WorkerCoordinator {
@@ -169,12 +176,15 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     engine: Arc<HarnessEngine>,
     default_workspace: PathBuf,
+    token: &str,
 ) -> std::io::Result<()> {
-    let router = build_router(engine, default_workspace);
+    let router = build_router(engine, default_workspace, token);
     axum::serve(listener, router).await
 }
 
-pub fn build_router(engine: Arc<HarnessEngine>, default_workspace: PathBuf) -> Router {
+pub fn build_router(engine: Arc<HarnessEngine>, default_workspace: PathBuf, token: &str) -> Router {
+    let default_workspace = std::fs::canonicalize(&default_workspace).unwrap_or(default_workspace);
+    let token: Arc<str> = token.into();
     let state = ServerState {
         engine,
         workers: Arc::new(WorkerCoordinator::new()),
@@ -182,7 +192,7 @@ pub fn build_router(engine: Arc<HarnessEngine>, default_workspace: PathBuf) -> R
     };
 
     Router::new()
-        .route("/health", get(health_handler))
+        .route("/v1/info", get(info_handler))
         .route("/v1/tools", get(list_tools_handler))
         .route(
             "/v1/sessions",
@@ -209,14 +219,38 @@ pub fn build_router(engine: Arc<HarnessEngine>, default_workspace: PathBuf) -> R
             "/v1/workers/tasks/:task_id/complete",
             post(complete_worker_task),
         )
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn_with_state(token, require_token))
+        .route("/health", get(health_handler))
         .with_state(state)
 }
 
-async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
-    let tools = state.engine.tool_definitions().await;
+async fn require_token(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map_or("", |(_, token)| token.trim());
+    if !token.is_empty() && bool::from(presented.as_bytes().ct_eq(token.as_bytes())) {
+        next.run(request).await
+    } else {
+        ApiError::Unauthorized.into_response()
+    }
+}
+
+/// Open to anyone, for load balancers. Details are in `/v1/info`.
+async fn health_handler() -> impl IntoResponse {
     Json(json!({
         "status": "ok",
+        "protocol": PROTOCOL_VERSION,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn info_handler(State(state): State<ServerState>) -> impl IntoResponse {
+    let tools = state.engine.tool_definitions().await;
+    Json(json!({
         "protocol": PROTOCOL_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
         "provider": state.engine.provider().provider_name(),
@@ -246,6 +280,14 @@ async fn create_session_handler(
         .workspace_root
         .map(PathBuf::from)
         .unwrap_or_else(|| state.default_workspace.clone());
+    let allowed =
+        std::fs::canonicalize(&ws).is_ok_and(|path| path.starts_with(&state.default_workspace));
+    if !allowed {
+        return Err(ApiError::Forbidden(format!(
+            "`workspace_root` must be an existing directory inside `{}`",
+            state.default_workspace.display()
+        )));
+    }
 
     let session_id = state
         .engine
@@ -382,13 +424,14 @@ async fn stream_turn_handler(
     State(state): State<ServerState>,
     Path(session_id): Path<String>,
     Json(req): Json<RunTurnRequest>,
-) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let guard = state.engine.claim_session(&session_id).await?;
     let (tx, rx) = mpsc::unbounded_channel::<TurnStreamEvent>();
     let engine = state.engine.clone();
 
     tokio::spawn(async move {
         if let Err(err) = engine
-            .run_turn(&session_id, &req.prompt, Some(tx.clone()))
+            .run_claimed_turn(guard, &req.prompt, Some(tx.clone()))
             .await
         {
             let _ = tx.send(TurnStreamEvent::Error {
@@ -402,7 +445,7 @@ async fn stream_turn_handler(
         Ok(Event::default().data(json_str))
     });
 
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -439,22 +482,45 @@ async fn resolve_approval_handler(
 async fn register_worker_handler(
     State(state): State<ServerState>,
     Json(req): Json<WorkerRegistrationRequest>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, ApiError> {
     let (worker_id, _initial_rx) = state.workers.create_worker_queue().await;
     let mut registered_tools = Vec::with_capacity(req.tools.len());
+    let mut handlers: Vec<Arc<dyn ToolHandler>> = Vec::with_capacity(req.tools.len());
 
     for mut tool in req.tools {
         tool.source = ToolSource::RemoteWorker {
             worker_id: worker_id.clone(),
         };
         registered_tools.push(tool.name.clone());
-        let handler = Arc::new(RemoteWorkerToolHandler {
+        handlers.push(Arc::new(RemoteWorkerToolHandler {
             definition: tool,
             worker_id: worker_id.clone(),
             coordinator: state.workers.clone(),
-        });
-        state.engine.register_tool(handler).await;
+        }));
     }
+
+    // Held until the tools are in place, so registrations cannot interleave.
+    let mut names = state.workers.names.lock().await;
+    let same_worker = |tool: &ToolDefinition| match &tool.source {
+        ToolSource::RemoteWorker { worker_id } => names.get(worker_id) == Some(&req.worker_name),
+        _ => false,
+    };
+    if let Err(name) = state.engine.replace_tools(handlers, same_worker).await {
+        state.workers.worker_queues.lock().await.remove(&worker_id);
+        return Err(ApiError::Conflict(format!(
+            "a tool named `{name}` already exists; choose another name"
+        )));
+    }
+    let mut queues = state.workers.worker_queues.lock().await;
+    names.retain(|id, name| {
+        let replaced = *name == req.worker_name;
+        if replaced {
+            queues.remove(id);
+        }
+        !replaced
+    });
+    names.insert(worker_id.clone(), req.worker_name.clone());
+    drop((names, queues));
 
     tracing::info!(
         worker_id = %worker_id,
@@ -463,13 +529,13 @@ async fn register_worker_handler(
         "registered outbound remote worker"
     );
 
-    (
+    Ok((
         StatusCode::CREATED,
         Json(WorkerRegistrationResponse {
             worker_id,
             registered_tools,
         }),
-    )
+    ))
 }
 
 async fn stream_worker_tasks(
@@ -508,6 +574,9 @@ async fn complete_worker_task(
 #[derive(Debug)]
 enum ApiError {
     Engine(EngineError),
+    Unauthorized,
+    Forbidden(String),
+    Conflict(String),
     NotFound(String),
     BadRequest(String),
 }
@@ -531,6 +600,15 @@ impl IntoResponse for ApiError {
                 StatusCode::NOT_FOUND,
                 format!("approval `{approval_id}` not found on session `{session_id}`"),
             ),
+            ApiError::Engine(err @ EngineError::SessionBusy(_)) => {
+                (StatusCode::CONFLICT, err.to_string())
+            }
+            ApiError::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "send the daemon's token as `Authorization: Bearer <token>`".into(),
+            ),
+            ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+            ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
             ApiError::Engine(other) => (StatusCode::BAD_GATEWAY, other.to_string()),
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
@@ -548,6 +626,150 @@ mod tests {
     use harness_sandbox::{select_sandbox, SandboxMode};
     use harness_storage::SqliteEventStore;
     use harness_tools::ToolRegistry;
+
+    const TOKEN: &str = "test-token";
+
+    fn client() -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let value = format!("Bearer {TOKEN}").parse().unwrap();
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
+    }
+
+    /// Starts a daemon whose model answers "done" `turns` times.
+    async fn start(workspace: &std::path::Path, turns: usize) -> (String, Arc<HarnessEngine>) {
+        let done = ProviderResponse {
+            content: Some("done".into()),
+            ..Default::default()
+        };
+        let engine = Arc::new(HarnessEngine::new(
+            Arc::new(SqliteEventStore::in_memory().unwrap()),
+            Arc::new(ScriptedMockProvider::new("gpt-4.1", vec![done; turns])),
+            Arc::new(EnterprisePolicyEngine::default()),
+            Arc::new(SecretRedactor::new()),
+            ToolRegistry::with_builtin_defaults(),
+            select_sandbox(SandboxMode::Scoped),
+            harness_core::EngineConfig::default(),
+        ));
+        let app = build_router(engine.clone(), workspace.to_path_buf(), TOKEN);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, engine)
+    }
+
+    #[tokio::test]
+    async fn the_api_needs_the_token_and_is_closed_to_web_pages() {
+        let ws = tempfile::tempdir().unwrap();
+        let (base, engine) = start(ws.path(), 0).await;
+        let anyone = reqwest::Client::new();
+        for auth in [None, Some("Bearer wrong"), Some("Bearer "), Some(TOKEN)] {
+            for (method, path) in [
+                (reqwest::Method::POST, "/v1/sessions"),
+                (reqwest::Method::GET, "/v1/tools"),
+                (reqwest::Method::GET, "/v1/info"),
+                (reqwest::Method::POST, "/v1/sessions/s/turns"),
+                (reqwest::Method::POST, "/v1/sessions/s/turns/stream"),
+                (reqwest::Method::POST, "/v1/sessions/s/approvals/a"),
+                (reqwest::Method::POST, "/v1/workers/register"),
+                (reqwest::Method::GET, "/v1/workers/w/tasks"),
+                (reqwest::Method::POST, "/v1/workers/tasks/t/complete"),
+            ] {
+                let mut request = anyone.request(method, format!("{base}{path}"));
+                if let Some(auth) = auth {
+                    request = request.header("authorization", auth);
+                }
+                assert_eq!(request.send().await.unwrap().status(), 401, "{path}");
+            }
+        }
+        assert!(engine.store().list_sessions(1).await.unwrap().is_empty());
+
+        let health = anyone.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(health.status(), 200);
+
+        let preflight = anyone
+            .request(reqwest::Method::OPTIONS, format!("{base}/v1/sessions"))
+            .header("origin", "https://evil.example")
+            .header("access-control-request-method", "POST")
+            .send()
+            .await
+            .unwrap();
+        assert!(!preflight
+            .headers()
+            .contains_key("access-control-allow-origin"));
+    }
+
+    #[tokio::test]
+    async fn sessions_stay_inside_the_served_workspace() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(ws.path().join("repo")).unwrap();
+        let (base, _) = start(ws.path(), 0).await;
+        for (root, expected) in [
+            (ws.path().join("repo"), 201),
+            (outside.path().to_path_buf(), 403),
+            (ws.path().join("repo/../.."), 403),
+            (ws.path().join("missing"), 403),
+        ] {
+            let request = client()
+                .post(format!("{base}/v1/sessions"))
+                .json(&json!({ "workspace_root": root }));
+            assert_eq!(request.send().await.unwrap().status(), expected, "{root:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_session_refuses_another_turn() {
+        let ws = tempfile::tempdir().unwrap();
+        let (base, engine) = start(ws.path(), 1).await;
+        let session = engine.create_session(ws.path(), None, None).await.unwrap();
+        let guard = engine.claim_session(&session).await.unwrap();
+        let send = |path: &str| {
+            client()
+                .post(format!("{base}/v1/sessions/{session}/{path}"))
+                .json(&json!({ "prompt": "hi" }))
+                .send()
+        };
+        assert_eq!(send("turns").await.unwrap().status(), 409);
+        assert_eq!(send("turns/stream").await.unwrap().status(), 409);
+        drop(guard);
+        assert_eq!(send("turns").await.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn workers_cannot_shadow_tools_but_can_reconnect() {
+        let ws = tempfile::tempdir().unwrap();
+        let (base, engine) = start(ws.path(), 0).await;
+        let register = |worker: &str, tools: &[&str]| {
+            let tools = tools.iter().map(|name| ToolDefinition {
+                name: name.to_string(),
+                description: "remote".into(),
+                parameters: json!({}),
+                source: ToolSource::NativeRust,
+            });
+            client()
+                .post(format!("{base}/v1/workers/register"))
+                .json(&WorkerRegistrationRequest {
+                    worker_name: worker.into(),
+                    tools: tools.collect(),
+                })
+                .send()
+        };
+        assert_eq!(register("a", &["x", "bash"]).await.unwrap().status(), 409);
+        assert_eq!(register("a", &["x", "x"]).await.unwrap().status(), 409);
+        assert_eq!(register("a", &["x", "y"]).await.unwrap().status(), 201);
+        assert_eq!(register("b", &["x"]).await.unwrap().status(), 409);
+        // The same worker, restarted with a different set of tools.
+        assert_eq!(register("a", &["x", "z"]).await.unwrap().status(), 201);
+        let tools = engine.tool_definitions().await;
+        let has = |name: &str| tools.iter().any(|t| t.name == name);
+        assert!(has("x") && has("z") && !has("y"));
+        let bash = tools.iter().find(|t| t.name == "bash").unwrap();
+        assert_eq!(bash.source, ToolSource::NativeRust);
+    }
 
     #[tokio::test]
     async fn server_executes_outbound_worker_tool_end_to_end() {
@@ -587,7 +809,7 @@ mod tests {
             harness_core::EngineConfig::default(),
         ));
 
-        let app = build_router(engine, ws.path().to_path_buf());
+        let app = build_router(engine, ws.path().to_path_buf(), TOKEN);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -595,7 +817,7 @@ mod tests {
         });
 
         let base = format!("http://{addr}");
-        let http = reqwest::Client::new();
+        let http = client();
 
         // 1. Register outbound worker tool
         let reg_resp: WorkerRegistrationResponse = http

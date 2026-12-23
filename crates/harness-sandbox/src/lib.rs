@@ -1,10 +1,14 @@
 //! Command execution sandboxing with automatic credential environment stripping
-//! and OS-native filesystem write containment (macOS Seatbelt / Linux `bwrap`).
+//! and OS-native filesystem write containment (macOS Seatbelt).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+
+mod process;
+
+pub use process::{kill_running_commands, termination_signal};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -57,6 +61,11 @@ pub trait SandboxDriver: Send + Sync {
         false
     }
 
+    /// Whether the OS stops commands from reading secret `.env` files.
+    fn enforces_secret_files(&self) -> bool {
+        false
+    }
+
     async fn execute(&self, spec: CommandSpec) -> Result<CommandOutput, SandboxError>;
 }
 
@@ -104,8 +113,7 @@ pub fn is_sensitive_env_var(key: &str) -> bool {
         "_SECRET",
         "_SECRET_KEY",
         "_PRIVATE_KEY",
-        "_ACCESS_TOKEN",
-        "_AUTH_TOKEN",
+        "_TOKEN",
         "_PASSWORD",
     ];
     SUFFIX_DENY.iter().any(|suffix| upper.ends_with(suffix))
@@ -126,9 +134,17 @@ fn apply_sanitized_env(cmd: &mut Command) {
 // Driver 1: macOS Kernel Seatbelt Sandbox (`/usr/bin/sandbox-exec`)
 // ---------------------------------------------------------------------------
 
-pub struct SeatbeltSandbox;
+#[derive(Default)]
+pub struct SeatbeltSandbox {
+    /// Paths commands may neither read nor write, even inside the workspace.
+    protected: Vec<PathBuf>,
+}
 
 impl SeatbeltSandbox {
+    pub fn new(protected: Vec<PathBuf>) -> Self {
+        Self { protected }
+    }
+
     pub fn is_supported() -> bool {
         if !cfg!(target_os = "macos") || !Path::new("/usr/bin/sandbox-exec").exists() {
             return false;
@@ -144,7 +160,7 @@ impl SeatbeltSandbox {
             .unwrap_or(false)
     }
 
-    fn build_profile(workspace_root: &Path, allow_network: bool) -> String {
+    fn build_profile(&self, workspace_root: &Path, allow_network: bool) -> String {
         let ws = escape_sbpl_path(workspace_root);
         let mut profile = String::from("(version 1)\n(allow default)\n");
 
@@ -188,7 +204,43 @@ impl SeatbeltSandbox {
             ));
         }
 
+        // Secret `.env` files. Denying writes stops a command from renaming one to read it.
+        profile.push_str(
+            "(deny file-read-data file-write*\n  (require-all\n    \
+             (regex #\"/\\.[eE][nN][vV](\\.[^/]*)?$\")\n    \
+             (require-not (regex #\"/\\.[eE][nN][vV]\\.[eE][xX][aA][mM][pP][lL][eE]$\"))))\n",
+        );
+
+        // Last, because later rules win.
+        for path in &self.protected {
+            let resolved = resolve_missing(path);
+            profile.push_str(&format!(
+                "(deny file-read* file-write* (subpath \"{}\"))\n",
+                escape_sbpl_path(&resolved)
+            ));
+            // Moving a parent directory would take the path out from under the rule above.
+            for parent in resolved.ancestors().skip(1) {
+                profile.push_str(&format!(
+                    "(deny file-write-unlink (literal \"{}\"))\n",
+                    escape_sbpl_path(parent)
+                ));
+            }
+        }
+
         profile
+    }
+}
+
+/// Canonicalizes a path whose last component may not exist yet, such as an SQLite `-wal` file.
+fn resolve_missing(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(name),
+        _ => path.to_path_buf(),
     }
 }
 
@@ -210,8 +262,12 @@ impl SandboxDriver for SeatbeltSandbox {
         true
     }
 
+    fn enforces_secret_files(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, spec: CommandSpec) -> Result<CommandOutput, SandboxError> {
-        let profile = Self::build_profile(&spec.workspace_root, spec.allow_network);
+        let profile = self.build_profile(&spec.workspace_root, spec.allow_network);
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
         cmd.args(["-p", &profile, "/bin/sh", "-c", &spec.command]);
         cmd.current_dir(&spec.cwd);
@@ -265,9 +321,19 @@ async fn run_with_timeout(
     driver_name: &str,
 ) -> Result<CommandOutput, SandboxError> {
     let started = Instant::now();
+    #[cfg(unix)]
+    cmd.process_group(0);
     let child = cmd.spawn()?;
+    let pid = child.id();
+    let mut output = std::pin::pin!(child.wait_with_output());
+    // Declared after `output`, so a cancelled command's group is killed before its shell is reaped.
+    let group = process::CommandGroup::new(pid);
+    let result = tokio::time::timeout(timeout, output.as_mut()).await;
+    if matches!(result, Ok(Ok(_))) {
+        group.finished();
+    }
 
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    match result {
         Ok(Ok(output)) => Ok(CommandOutput {
             exit_code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -282,13 +348,21 @@ async fn run_with_timeout(
 
 /// Selects the strongest available OS sandbox for the current host.
 pub fn select_sandbox(mode: SandboxMode) -> Arc<dyn SandboxDriver> {
+    select_sandbox_protecting(mode, Vec::new())
+}
+
+/// Like [`select_sandbox`], and keeps commands away from `protected` where the OS can.
+pub fn select_sandbox_protecting(
+    mode: SandboxMode,
+    protected: Vec<PathBuf>,
+) -> Arc<dyn SandboxDriver> {
     match mode {
-        SandboxMode::Seatbelt => Arc::new(SeatbeltSandbox),
+        SandboxMode::Seatbelt => Arc::new(SeatbeltSandbox::new(protected)),
         SandboxMode::Scoped => Arc::new(ScopedProcessSandbox),
         SandboxMode::Auto => {
             if SeatbeltSandbox::is_supported() {
                 tracing::debug!("activated macOS Seatbelt kernel sandbox");
-                Arc::new(SeatbeltSandbox)
+                Arc::new(SeatbeltSandbox::new(protected))
             } else {
                 Arc::new(ScopedProcessSandbox)
             }
@@ -342,8 +416,9 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
+        let sandbox = SeatbeltSandbox::default();
         let connect = |allow_network| {
-            SeatbeltSandbox.execute(CommandSpec {
+            sandbox.execute(CommandSpec {
                 command: format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}"),
                 cwd: dir.path().to_path_buf(),
                 workspace_root: dir.path().to_path_buf(),
@@ -353,5 +428,72 @@ mod tests {
         };
         assert_ne!(connect(false).await.unwrap().exit_code, 0);
         assert_eq!(connect(true).await.unwrap().exit_code, 0);
+    }
+
+    fn spec(dir: &Path, command: &str, timeout_ms: u64) -> CommandSpec {
+        CommandSpec {
+            command: command.into(),
+            cwd: dir.to_path_buf(),
+            workspace_root: dir.to_path_buf(),
+            timeout: Duration::from_millis(timeout_ms),
+            allow_network: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn seatbelt_hides_secret_and_protected_files() {
+        if !SeatbeltSandbox::is_supported() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("state/audit")).unwrap();
+        std::fs::write(ws.join("state/audit/log"), "hunter2").unwrap();
+        std::fs::write(ws.join(".env"), "hunter2").unwrap();
+        std::fs::write(ws.join(".env.example"), "example").unwrap();
+        let sandbox = SeatbeltSandbox::new(vec![ws.join("state/audit")]);
+        for command in [
+            "cat .env",
+            "cat .ENV",
+            "mv .env x; cat x",
+            "ln .env x; cat x",
+            "ln -s .env x; cat x",
+            "cp -c .env x; cat x",
+            "cat state/audit/log",
+            "mv state s2; cat s2/audit/log",
+            "mv state/audit state/a2; cat state/a2/log",
+            "rm -rf state",
+        ] {
+            let out = sandbox.execute(spec(ws, command, 5000)).await.unwrap();
+            assert!(!out.stdout.contains("hunter2"), "{command}");
+            assert_ne!(out.exit_code, 0, "{command}");
+        }
+        assert!(ws.join("state/audit/log").exists());
+        let example = sandbox.execute(spec(ws, "cat .env.example", 5000));
+        assert_eq!(example.await.unwrap().stdout, "example");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_and_cancelled_commands_leave_no_children() {
+        let mut drivers: Vec<Arc<dyn SandboxDriver>> = vec![Arc::new(ScopedProcessSandbox)];
+        if SeatbeltSandbox::is_supported() {
+            drivers.push(Arc::new(SeatbeltSandbox::default()));
+        }
+        for driver in drivers {
+            let dir = tempfile::tempdir().unwrap();
+            let command = "touch started; (sleep 1.5; touch survived) & wait";
+            let timed_out = driver.execute(spec(dir.path(), command, 700)).await;
+            assert!(matches!(timed_out, Err(SandboxError::Timeout(_))));
+
+            let running = driver.execute(spec(dir.path(), command, 60_000));
+            assert!(tokio::time::timeout(Duration::from_millis(700), running)
+                .await
+                .is_err());
+
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert!(dir.path().join("started").exists());
+            assert!(!dir.path().join("survived").exists());
+        }
     }
 }

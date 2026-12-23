@@ -1,5 +1,6 @@
 //! Governance policy engine and linear-time `O(n)` DLP secret redactor.
 
+mod shell;
 mod web;
 
 use std::path::{Component, Path, PathBuf};
@@ -8,8 +9,10 @@ use aho_corasick::AhoCorasick;
 use harness_proto::{PolicyDecision, ToolCall};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use shell::{ShellRules, ShellVerdict};
 use url::Url;
 
+pub use shell::{is_secret_env_file, CAN_RUN_ANYTHING};
 pub use web::{ip_allowed, NetworkAccess, WebPolicy};
 
 /// Linear-time secret redactor using an `AhoCorasick` prefix pre-filter so clean
@@ -103,13 +106,63 @@ impl SecretRedactor {
 
         (current, total_redactions)
     }
+
+    /// Scrubs the JSON arguments of a tool call. Strings are redacted after decoding, because
+    /// an escape such as `\n` right before a key hides it from the patterns.
+    pub fn redact_json(&self, raw: &str) -> String {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return self.redact(raw).0;
+        };
+        if self.redact_value(&mut value) {
+            value.to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+
+    fn redact_value(&self, value: &mut serde_json::Value) -> bool {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => {
+                let (clean, count) = self.redact(text);
+                *text = clean;
+                count > 0
+            }
+            Value::Array(items) => items
+                .iter_mut()
+                .fold(false, |changed, item| self.redact_value(item) | changed),
+            Value::Object(map) => {
+                let mut changed = false;
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .map(|(key, mut item)| {
+                        let (key, count) = self.redact(&key);
+                        changed |= self.redact_value(&mut item) | (count > 0);
+                        (key, item)
+                    })
+                    .collect();
+                changed
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyConfig {
     pub enforce_workspace_boundary: bool,
     pub block_dotenv_reads: bool,
+    /// Ask before any `bash` command that is not known to be read-only.
     pub require_approval_for_destructive_bash: bool,
+    /// Command prefixes the operator lets run without asking, such as `cargo test`.
+    #[serde(default)]
+    pub bash_allow: Vec<String>,
+    /// Set when the sandbox stops commands from reading secret `.env` files.
+    #[serde(default)]
+    pub secret_files_enforced: bool,
+    /// Files and directories no tool may touch, such as the audit log.
+    #[serde(default)]
+    pub protected_paths: Vec<PathBuf>,
     /// Network access for `bash` commands that request it with `"network": true`.
     #[serde(default)]
     pub bash_network: NetworkAccess,
@@ -125,6 +178,9 @@ impl Default for PolicyConfig {
             enforce_workspace_boundary: true,
             block_dotenv_reads: true,
             require_approval_for_destructive_bash: true,
+            bash_allow: Vec::new(),
+            secret_files_enforced: false,
+            protected_paths: Vec::new(),
             bash_network: NetworkAccess::default(),
             bash_network_enforced: false,
         }
@@ -154,7 +210,7 @@ impl EnterprisePolicyEngine {
     pub fn new(config: PolicyConfig) -> Self {
         let deny_bash_patterns = vec![
             (
-                Regex::new(r"(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+/(?:\s|$|\*)").unwrap(),
+                Regex::new(r"(?i)\brm\b(?:\s+-\S+)*\s+/(?:\s|$|\*)").unwrap(),
                 "refusing catastrophic root filesystem deletion",
             ),
             (
@@ -167,26 +223,28 @@ impl EnterprisePolicyEngine {
             ),
         ];
 
+        // Unlisted commands ask anyway. These give the riskiest ones their own reason, so that a
+        // session-wide grant for `git push` does not also cover `git push -f`.
         let approval_bash_patterns = vec![
             (
-                Regex::new(r"(?i)\bgit\s+push\b[^\n]*--force").unwrap(),
+                Regex::new(r"\bgit\b[^\n;|&]*\bpush\b[^\n;|&]*\s(?:--force|--mirror|--delete|-[a-zA-Z]*[fd]|\+\S)").unwrap(),
                 "force-pushing git history requires human approval",
             ),
             (
-                Regex::new(r"(?i)\bgit\s+reset\s+--hard\b").unwrap(),
+                Regex::new(r"(?i)\bgit\b[^\n;|&]*\breset\b[^\n;|&]*--hard\b").unwrap(),
                 "destructive `git reset --hard` requires human approval",
             ),
             (
-                Regex::new(r"(?i)\brm\s+-[a-z]*r[a-z]*f\b").unwrap(),
-                "recursive forced deletion (`rm -rf`) requires human approval",
+                Regex::new(r"(?i)\brm\b[^\n;|&]*\s-(?:[a-z]*r|-recursive)").unwrap(),
+                "recursive deletion (`rm -rf`) requires human approval",
             ),
             (
-                Regex::new(r"(?i)\b(?:kubectl|helm)\s+(?:delete|apply|upgrade|uninstall)\b")
+                Regex::new(r"(?i)\b(?:kubectl|helm)\b[^\n;|&]*\s(?:delete|apply|upgrade|uninstall)\b")
                     .unwrap(),
                 "cluster mutation (`kubectl`/`helm`) requires human approval",
             ),
             (
-                Regex::new(r"(?i)\bterraform\s+(?:apply|destroy)\b").unwrap(),
+                Regex::new(r"(?i)\b(?:terraform|tofu)\b[^\n;|&]*\s(?:apply|destroy)\b").unwrap(),
                 "infrastructure mutation (`terraform`) requires human approval",
             ),
             (
@@ -259,19 +317,48 @@ impl EnterprisePolicyEngine {
             };
         }
 
+        if self
+            .config
+            .protected_paths
+            .iter()
+            .any(|p| candidate.starts_with(normalize_lexical(p)))
+        {
+            return PolicyDecision::Deny {
+                reason: format!("path `{raw_path}` holds 4Harness's own state"),
+            };
+        }
+
         if let Some(name) = candidate.file_name().and_then(|n| n.to_str()) {
-            if self.config.block_dotenv_reads
-                && (name == ".env" || (name.starts_with(".env.") && name != ".env.example"))
-            {
-                return PolicyDecision::Deny {
-                    reason: format!(
-                        "access to secret environment file `{name}` is blocked by policy (use `.env.example` for schema reference)"
-                    ),
-                };
+            if self.config.block_dotenv_reads && is_secret_env_file(name) {
+                return deny_secret_file(name);
             }
         }
 
         PolicyDecision::Allow
+    }
+
+    /// Git runs programs named in `.git`, so writing there would let a later `git status`,
+    /// which is not gated, run anything.
+    fn check_git_metadata(&self, raw_path: &str, workspace_root: &Path) -> PolicyDecision {
+        let candidate = resolve_normalized_path(workspace_root, Path::new(raw_path));
+        let in_git = candidate
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"));
+        if in_git {
+            PolicyDecision::RequireApproval {
+                reason: "changing `.git` can make git run programs".into(),
+            }
+        } else {
+            PolicyDecision::Allow
+        }
+    }
+}
+
+fn deny_secret_file(name: &str) -> PolicyDecision {
+    PolicyDecision::Deny {
+        reason: format!(
+            "access to secret environment file `{name}` is blocked by policy (use `.env.example` for schema reference)"
+        ),
     }
 }
 
@@ -293,6 +380,9 @@ impl PolicyEngine for EnterprisePolicyEngine {
                     if verdict != PolicyDecision::Allow {
                         return verdict;
                     }
+                    if matches!(tool_call.name.as_str(), "write_file" | "edit_file") {
+                        return self.check_git_metadata(path_str, workspace_root);
+                    }
                 }
                 PolicyDecision::Allow
             }
@@ -313,6 +403,20 @@ impl PolicyEngine for EnterprisePolicyEngine {
                     }
                 }
 
+                let review = shell::review(
+                    command,
+                    &ShellRules {
+                        allow: &self.config.bash_allow,
+                        workspace_root,
+                        secret_files_enforced: self.config.secret_files_enforced,
+                    },
+                );
+                if let (true, ShellVerdict::SecretFile(name)) =
+                    (self.config.block_dotenv_reads, &review)
+                {
+                    return deny_secret_file(name);
+                }
+
                 let network = self.check_bash_network(&args, command);
                 if matches!(network, PolicyDecision::Deny { .. }) {
                     return network;
@@ -323,6 +427,11 @@ impl PolicyEngine for EnterprisePolicyEngine {
                 if self.config.require_approval_for_destructive_bash {
                     let matched = self.approval_bash_patterns.iter();
                     reasons.extend(matched.filter(|(re, _)| re.is_match(command)).map(|r| r.1));
+                    match &review {
+                        ShellVerdict::Safe => {}
+                        ShellVerdict::Ask(why) => reasons.extend(why.iter().map(String::as_str)),
+                        ShellVerdict::SecretFile(_) => reasons.push("command names a secret file"),
+                    }
                 }
                 if let PolicyDecision::RequireApproval { reason } = &network {
                     reasons.push(reason);
@@ -353,24 +462,9 @@ impl PolicyEngine for EnterprisePolicyEngine {
     }
 }
 
-/// Lexically resolves relative paths and `..` components without requiring the target file to exist yet.
+/// Resolves relative paths, `..` components, and symlinks without requiring the target to exist.
 pub fn resolve_normalized_path(base: &Path, target: &Path) -> PathBuf {
-    let combined = if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        base.join(target)
-    };
-    let normalized = normalize_lexical(&combined);
-    // If file or parent already exists on disk, resolve symlinks to prevent symlink escape.
-    if let Ok(canon) = std::fs::canonicalize(&normalized) {
-        return canon;
-    }
-    if let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name()) {
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            return canon_parent.join(name);
-        }
-    }
-    normalized
+    normalize_lexical(&base.join(target))
 }
 
 pub fn normalize_lexical(path: &Path) -> PathBuf {
@@ -385,6 +479,13 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
                 out.pop();
             }
             other => out.push(other.as_os_str()),
+        }
+    }
+    // Resolve the part that exists, so a symlink above a missing file cannot hide an escape.
+    for ancestor in out.ancestors().skip(1) {
+        if let (Ok(canon), Ok(rest)) = (std::fs::canonicalize(ancestor), out.strip_prefix(ancestor))
+        {
+            return canon.join(rest);
         }
     }
     out
@@ -437,6 +538,22 @@ mod tests {
             engine.evaluate(&dotenv_call, &tmp),
             PolicyDecision::Deny { .. }
         ));
+
+        #[cfg(unix)]
+        {
+            let link = tmp.join("escape");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink("/usr", &link).unwrap();
+            let through_link = json!({ "path": "escape/missing/file" }).to_string();
+            let call = ToolCall {
+                arguments: through_link,
+                ..escape_call.clone()
+            };
+            assert!(matches!(
+                engine.evaluate(&call, &tmp),
+                PolicyDecision::Deny { .. }
+            ));
+        }
 
         let example_call = ToolCall {
             id: "3".into(),
@@ -538,26 +655,26 @@ mod tests {
         };
         let online = json!({ "command": "cargo add serde", "network": true });
         let curl = json!({ "command": "curl https://example.com" });
-        let local = json!({ "command": "cargo test" });
+        let local = json!({ "command": "ls src" });
 
         let ask = engine(NetworkAccess::Ask, true);
         assert_eq!(
             evaluate(&ask, "bash", online.clone()),
-            "ask: command requests network access"
+            "ask: `cargo add` is not on the known-safe list; command requests network access"
         );
-        // The sandbox blocks it, so there is nothing to approve.
-        assert_eq!(evaluate(&ask, "bash", curl.clone()), "allow");
+        // The sandbox blocks the network, so only the command itself needs approval.
+        assert!(!evaluate(&ask, "bash", curl.clone()).contains("network"));
         assert_eq!(evaluate(&ask, "bash", local.clone()), "allow");
 
         let unenforced = engine(NetworkAccess::Ask, false);
-        assert!(evaluate(&unenforced, "bash", curl.clone()).starts_with("ask"));
+        assert!(evaluate(&unenforced, "bash", curl.clone()).ends_with("use the network"));
         assert_eq!(evaluate(&unenforced, "bash", local), "allow");
 
         let deny = engine(NetworkAccess::Deny, true);
         assert!(evaluate(&deny, "bash", online.clone()).starts_with("deny"));
         assert_eq!(
             evaluate(&engine(NetworkAccess::Allow, true), "bash", online),
-            "allow"
+            "ask: `cargo add` is not on the known-safe list"
         );
 
         let both = json!({ "command": "sudo apt update", "network": true });
@@ -567,5 +684,55 @@ mod tests {
         let hidden = json!({ "command": "rm -rf build; sudo reboot" });
         let reasons = evaluate(&ask, "bash", hidden);
         assert!(reasons.contains("rm -rf") && reasons.contains("sudo"));
+    }
+
+    #[test]
+    fn risky_spellings_keep_their_own_reason() {
+        let engine = EnterprisePolicyEngine::default();
+        for (command, expected) in [
+            ("rm -fr build", "recursive deletion"),
+            ("rm -r -f build", "recursive deletion"),
+            ("rm build -R", "recursive deletion"),
+            ("git push -f", "force-pushing"),
+            ("git -C x push origin +main", "force-pushing"),
+            ("terraform -chdir=infra destroy", "infrastructure mutation"),
+            ("kubectl -n prod delete pod x", "cluster mutation"),
+        ] {
+            let verdict = evaluate(&engine, "bash", json!({ "command": command }));
+            assert!(verdict.contains(expected), "{command}: {verdict}");
+        }
+        let push = evaluate(&engine, "bash", json!({ "command": "git push origin x" }));
+        assert!(!push.contains("force"), "{push}");
+        let root = evaluate(&engine, "bash", json!({ "command": "rm -fr /" }));
+        assert!(root.starts_with("deny"), "{root}");
+    }
+
+    #[test]
+    fn harness_state_and_git_metadata_are_guarded() {
+        let engine = EnterprisePolicyEngine::new(PolicyConfig {
+            protected_paths: vec!["/tmp/audit".into()],
+            ..PolicyConfig::default()
+        });
+        for tool in ["read_file", "write_file"] {
+            let state = evaluate(&engine, tool, json!({ "path": "audit/state.db" }));
+            assert!(state.starts_with("deny"), "{tool}: {state}");
+        }
+        let hook = json!({ "path": ".git/config" });
+        assert!(evaluate(&engine, "write_file", hook.clone()).starts_with("ask"));
+        assert_eq!(evaluate(&engine, "read_file", hook), "allow");
+        let cat = evaluate(&engine, "bash", json!({ "command": "cat .env" }));
+        assert!(cat.starts_with("deny"), "{cat}");
+    }
+
+    #[test]
+    fn redacts_secrets_inside_json_arguments() {
+        let redactor = SecretRedactor::new();
+        let raw = json!({ "a": ["x\nAKIAIOSFODNN7EXAMPLE"], "n": 1 }).to_string();
+        let clean: serde_json::Value = serde_json::from_str(&redactor.redact_json(&raw)).unwrap();
+        assert_eq!(
+            clean,
+            json!({ "a": ["x\n[REDACTED:AWS_ACCESS_KEY]"], "n": 1 })
+        );
+        assert_eq!(redactor.redact_json(r#"{ "a":  1 }"#), r#"{ "a":  1 }"#);
     }
 }

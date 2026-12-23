@@ -666,14 +666,18 @@ dependencies = [
  "harness-storage",
  "harness-tools",
  "harness-web",
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
  "unicode-width",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -744,6 +748,7 @@ name = "harness-sandbox"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "libc",
  "serde",
  "tempfile",
  "thiserror",
@@ -768,10 +773,10 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "tokio",
  "tokio-stream",
- "tower-http",
  "tracing",
  "uuid",
 ]
@@ -2081,7 +2086,6 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 

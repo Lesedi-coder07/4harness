@@ -24,7 +24,7 @@
   - **Child Env Secret Stripping:** `OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`, and `*_API_KEY` / `*_SECRET` variables are stripped from every `bash` tool subprocess—prompt injection running `env` cannot exfiltrate host credentials.
   - **Linear-Time `O(n)` DLP Redaction:** `Aho-Corasick` pre-filtered regex pipeline scrubs leaked API keys, AWS keys, GitHub PATs, Slack tokens, JWTs, and PEM private keys before tool outputs reach external LLMs or persisted logs.
   - **OS Kernel Sandboxing:** Dynamic macOS Seatbelt (`sandbox-exec`) profile restricts filesystem writes strictly to the workspace + temp directories and denies reads to `~/.ssh`, `~/.gnupg`, `~/.config/harness`, and the AWS, Azure, and Google Cloud credential directories.
-  - **Stateless Human-in-the-Loop (HITL) Gates:** Destructive commands (`git push --force`, `rm -rf`, `kubectl apply`, `terraform destroy`, `sudo`) pause execution cleanly without holding open sockets until approved.
+  - **Stateless Human-in-the-Loop (HITL) Gates:** Shell commands ask unless they are known to be read-only, and turns pause cleanly without holding open sockets until approved. See [Approvals](#approvals).
   - **SHA-256 Hash-Chained Audit Trail:** Every session event in SQLite WAL is cryptographically linked (`prev_hash` → `event_hash`) and verifiable via `4harness sessions verify <id>`.
 - **Language-Agnostic HTTP + SSE Control Plane & Worker Queue (`4harness serve`):** Any internal service (Rust, Python, Go, TypeScript, `curl`) can create sessions, stream SSE turns, resolve HITL approvals, or attach remote tool workers over plain HTTP + JSON + SSE.
 
@@ -153,6 +153,22 @@ Lists are comma-separated, and domains include their subdomains. Set these in yo
 
 ---
 
+## Approvals
+
+`bash` commands ask before they run, except plain read-only ones inside the workspace, such as `ls`, `grep`, `cat src/main.rs | head`, and `git diff`. Anything the checker cannot read with certainty, such as `$(...)`, redirection to a file, or a script, also asks.
+
+To let your project's usual commands through, name their prefixes:
+
+```bash
+4harness --bash-allow "cargo test,cargo clippy"   # or set HARNESS_BASH_ALLOW
+```
+
+A prefix covers everything that starts with it, and `cargo test` runs whatever code is in the tests. Riskier commands such as `rm -rf`, `git push --force`, and `terraform destroy` ask even when a prefix matches. `HARNESS_BASH_ALLOW` is ignored in a project's `.env`.
+
+Tools cannot read or write secret `.env` files (`.env.example` is fine). On macOS the sandbox enforces this for every command, so a program that loads `.env` itself fails when the agent runs it.
+
+---
+
 ## Headless HTTP + SSE Daemon (`4harness serve`)
 
 Start the daemon:
@@ -161,20 +177,29 @@ Start the daemon:
 4harness serve --bind 127.0.0.1:4800
 ```
 
+Every `/v1` request needs the daemon's token. It is generated on first start in `~/.config/harness/serve-token`; set `HARNESS_SERVER_TOKEN` to choose your own. Anyone with the token can run the agent and approve its actions, so treat it like a password. The daemon speaks plain HTTP: put TLS in front of it before you use it across a network.
+
 Create a session and stream live SSE events from any client or `curl`:
 
 ```bash
+AUTH="authorization: Bearer $(cat ~/.config/harness/serve-token)"
+
 SID=$(curl -s -X POST http://127.0.0.1:4800/v1/sessions \
-  -H "content-type: application/json" -d '{}' \
+  -H "$AUTH" -H "content-type: application/json" -d '{}' \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['session_id'])")
 
 curl -N -X POST "http://127.0.0.1:4800/v1/sessions/$SID/turns/stream" \
-  -H "content-type: application/json" \
+  -H "$AUTH" -H "content-type: application/json" \
   -d '{"prompt":"Summarize the workspace crate boundaries"}'
 
 # Cryptographically verify the session's SHA-256 audit chain
-curl -s "http://127.0.0.1:4800/v1/sessions/$SID/verify"
+curl -s -H "$AUTH" "http://127.0.0.1:4800/v1/sessions/$SID/verify"
 ```
+
+- A session's `workspace_root` must be inside the daemon's `--workspace`.
+- A session runs one turn at a time. A second one gets `409 Conflict`.
+- A worker cannot register a tool name that is already taken. A worker that registers again under the same `worker_name` replaces its own tools.
+- `/health` needs no token. `/v1/info` has the model, sandbox, and tool count.
 
 ---
 
