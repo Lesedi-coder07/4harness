@@ -1,4 +1,4 @@
-# ⚡ 4Harness
+# 4Harness
 
 **100% Pure-Rust Enterprise AI Agent Runtime — single-binary speed, OS kernel sandboxing, and tamper-evident audit logs.**
 
