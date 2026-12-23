@@ -4,16 +4,17 @@
 //! `SandboxDriver`, and `EventStore` with parallel tool execution and zero-socket
 //! human-in-the-loop (HITL) pause/resume.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::future::join_all;
 use harness_policy::{NetworkAccess, PolicyEngine, SecretRedactor};
 use harness_proto::{
-    ApprovalRequest, PolicyDecision, ReasoningEffort, SessionEvent, SessionId, SessionSummary,
-    TokenUsage, ToolCall, ToolDefinition, ToolResult, TurnId, TurnStreamEvent,
+    ApprovalRequest, PolicyDecision, ReasoningEffort, ReasoningItem, SessionEvent, SessionId,
+    SessionSummary, TokenUsage, ToolCall, ToolDefinition, ToolResult, TurnId, TurnStreamEvent,
 };
 use harness_providers::{CompletionRequest, ModelProvider, ProviderError, ProviderStreamChunk};
 use harness_sandbox::SandboxDriver;
@@ -43,6 +44,9 @@ pub enum EngineError {
         session_id: String,
         approval_id: String,
     },
+
+    #[error("session `{0}` is already running a turn")]
+    SessionBusy(String),
 
     #[error("turn exceeded maximum step budget ({0} steps)")]
     MaxStepsExceeded(usize),
@@ -92,6 +96,26 @@ pub enum TurnOutcome {
     },
 }
 
+/// How long a new turn waits for the previous one to wind down. A client can react to a turn's
+/// last event slightly before the turn has let go of its session.
+const TURN_HANDOVER: Duration = Duration::from_millis(500);
+
+/// Marks a session as running a turn until dropped. Interleaved turns would pair tool results
+/// with the wrong calls.
+#[must_use]
+pub struct SessionGuard {
+    session_id: String,
+    busy: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.busy.lock() {
+            busy.remove(&self.session_id);
+        }
+    }
+}
+
 pub struct HarnessEngine {
     store: Arc<dyn EventStore>,
     provider: Arc<dyn ModelProvider>,
@@ -101,6 +125,7 @@ pub struct HarnessEngine {
     sandbox: Arc<dyn SandboxDriver>,
     config: EngineConfig,
     reasoning_effort: std::sync::RwLock<Option<ReasoningEffort>>,
+    busy: Arc<Mutex<HashSet<String>>>,
 }
 
 impl HarnessEngine {
@@ -123,6 +148,29 @@ impl HarnessEngine {
             sandbox,
             config,
             reasoning_effort: std::sync::RwLock::new(initial_effort),
+            busy: Arc::default(),
+        }
+    }
+
+    /// Claims a session for one turn, or fails if another turn in this process holds it.
+    pub async fn claim_session(&self, session_id: &str) -> Result<SessionGuard, EngineError> {
+        let deadline = Instant::now() + TURN_HANDOVER;
+        loop {
+            let claimed = self
+                .busy
+                .lock()
+                .expect("session lock poisoned")
+                .insert(session_id.to_string());
+            if claimed {
+                return Ok(SessionGuard {
+                    session_id: session_id.to_string(),
+                    busy: self.busy.clone(),
+                });
+            }
+            if Instant::now() >= deadline {
+                return Err(EngineError::SessionBusy(session_id.to_string()));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -154,6 +202,31 @@ impl HarnessEngine {
 
     pub async fn register_tool(&self, handler: Arc<dyn ToolHandler>) {
         self.tools.write().await.register(handler);
+    }
+
+    /// Registers `handlers` in place of the tools that `replaces` selects. Changes nothing and
+    /// returns the name if a tool would shadow any other tool.
+    pub async fn replace_tools(
+        &self,
+        handlers: Vec<Arc<dyn ToolHandler>>,
+        replaces: impl Fn(&ToolDefinition) -> bool,
+    ) -> Result<(), String> {
+        let mut tools = self.tools.write().await;
+        let (old, kept): (Vec<_>, Vec<_>) = tools.definitions().into_iter().partition(replaces);
+        let mut taken: HashSet<String> = kept.into_iter().map(|d| d.name).collect();
+        for handler in &handlers {
+            let name = handler.definition().name;
+            if !taken.insert(name.clone()) {
+                return Err(name);
+            }
+        }
+        for tool in old {
+            tools.unregister(&tool.name);
+        }
+        for handler in handlers {
+            tools.register(handler);
+        }
+        Ok(())
     }
 
     pub async fn unregister_tool(&self, name: &str) {
@@ -196,7 +269,35 @@ impl HarnessEngine {
         user_prompt: &str,
         stream_tx: Option<mpsc::UnboundedSender<TurnStreamEvent>>,
     ) -> Result<TurnOutcome, EngineError> {
+        let guard = self.claim_session(session_id).await?;
+        self.run_claimed_turn(guard, user_prompt, stream_tx).await
+    }
+
+    /// [`run_turn`](Self::run_turn) for a session that is already claimed.
+    pub async fn run_claimed_turn(
+        &self,
+        guard: SessionGuard,
+        user_prompt: &str,
+        stream_tx: Option<mpsc::UnboundedSender<TurnStreamEvent>>,
+    ) -> Result<TurnOutcome, EngineError> {
+        let session_id = guard.session_id.as_str();
         let summary = self.store.get_session_summary(session_id).await?;
+
+        // The new message moves the conversation past these; approving one later must not run it.
+        for approval_id in self.store.discard_pending_approvals(session_id).await? {
+            self.store
+                .append_event(
+                    session_id,
+                    SessionEvent::ApprovalResolved {
+                        approval_id,
+                        approved: false,
+                        approver: "4harness".into(),
+                        note: Some("superseded by a new message".into()),
+                    },
+                )
+                .await?;
+        }
+
         let workspace_root = PathBuf::from(&summary.workspace_root);
         let turn_id = format!("turn_{}", Uuid::new_v4().simple());
 
@@ -244,6 +345,7 @@ impl HarnessEngine {
         note: Option<String>,
         stream_tx: Option<mpsc::UnboundedSender<TurnStreamEvent>>,
     ) -> Result<TurnOutcome, EngineError> {
+        let _guard = self.claim_session(session_id).await?;
         let summary = self.store.get_session_summary(session_id).await?;
         let workspace_root = PathBuf::from(&summary.workspace_root);
 
@@ -263,7 +365,7 @@ impl HarnessEngine {
                     approval_id: approval_id.to_string(),
                     approved,
                     approver: approver.to_string(),
-                    note: note.clone(),
+                    note: note.as_ref().map(|n| self.scrub_text(n).0),
                 },
             )
             .await?;
@@ -446,8 +548,8 @@ impl HarnessEngine {
                     SessionEvent::AssistantResponse {
                         turn_id: turn_id.to_string(),
                         content: scrubbed_content.clone(),
-                        tool_calls: response.tool_calls.clone(),
-                        reasoning_items: response.reasoning_items.clone(),
+                        tool_calls: self.scrub_calls(&response.tool_calls),
+                        reasoning_items: self.scrub_reasoning(&response.reasoning_items),
                         usage: response.usage,
                     },
                 )
@@ -608,7 +710,12 @@ impl HarnessEngine {
                         .append_event(
                             session_id,
                             SessionEvent::ApprovalRequested {
-                                approval: approval.clone(),
+                                approval: ApprovalRequest {
+                                    tool_call: self.scrub_call(&approval.tool_call),
+                                    remaining_tool_calls: self
+                                        .scrub_calls(&approval.remaining_tool_calls),
+                                    ..approval.clone()
+                                },
                             },
                         )
                         .await?;
@@ -687,6 +794,27 @@ impl HarnessEngine {
         );
 
         result
+    }
+
+    /// For the log only: a tool still runs with the arguments the model gave.
+    fn scrub_call(&self, call: &ToolCall) -> ToolCall {
+        let mut call = call.clone();
+        if self.config.redact_secrets {
+            call.arguments = self.redactor.redact_json(&call.arguments);
+        }
+        call
+    }
+
+    fn scrub_calls(&self, calls: &[ToolCall]) -> Vec<ToolCall> {
+        calls.iter().map(|call| self.scrub_call(call)).collect()
+    }
+
+    fn scrub_reasoning(&self, items: &[ReasoningItem]) -> Vec<ReasoningItem> {
+        let mut items = items.to_vec();
+        for part in items.iter_mut().flat_map(|item| &mut item.summary) {
+            part.text = self.scrub_text(&part.text).0;
+        }
+        items
     }
 
     fn scrub_text(&self, input: &str) -> (String, usize) {
@@ -922,5 +1050,105 @@ mod tests {
                 other => panic!("expected a pause, got {other:?}"),
             }
         }
+    }
+
+    fn scripted(
+        steps: Vec<Vec<(&str, serde_json::Value)>>,
+    ) -> (HarnessEngine, Arc<SqliteEventStore>) {
+        let responses = steps
+            .into_iter()
+            .enumerate()
+            .map(|(step, calls)| ProviderResponse {
+                content: calls.is_empty().then(|| "done".into()),
+                tool_calls: calls
+                    .into_iter()
+                    .map(|(name, args)| ToolCall {
+                        id: format!("call_{step}"),
+                        name: name.into(),
+                        arguments: args.to_string(),
+                        item_id: None,
+                        extra: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        let store = Arc::new(SqliteEventStore::in_memory().unwrap());
+        let engine = HarnessEngine::new(
+            store.clone(),
+            Arc::new(ScriptedMockProvider::new("gpt-4.1", responses)),
+            Arc::new(EnterprisePolicyEngine::default()),
+            Arc::new(SecretRedactor::new()),
+            ToolRegistry::with_builtin_defaults(),
+            select_sandbox(SandboxMode::Scoped),
+            EngineConfig::default(),
+        );
+        (engine, store)
+    }
+
+    #[tokio::test]
+    async fn secrets_in_tool_arguments_run_but_are_not_logged() {
+        const KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+        let ws = tempfile::tempdir().unwrap();
+        let (engine, store) = scripted(vec![
+            vec![("write_file", json!({ "path": "k", "content": KEY }))],
+            vec![("bash", json!({ "command": format!("printf {KEY} > k2") }))],
+            vec![],
+        ]);
+        let session = engine.create_session(ws.path(), None, None).await.unwrap();
+        let paused = engine.run_turn(&session, "go", None).await.unwrap();
+        let TurnOutcome::PausedForApproval { approval, .. } = paused else {
+            panic!("expected a pause");
+        };
+        // The operator approves, and the tool runs, exactly what the model asked for.
+        assert!(approval.tool_call.arguments.contains(KEY));
+        engine
+            .resolve_approval(&session, &approval.approval_id, true, "me", None, None)
+            .await
+            .unwrap();
+        for file in ["k", "k2"] {
+            assert_eq!(std::fs::read_to_string(ws.path().join(file)).unwrap(), KEY);
+        }
+        let log = serde_json::to_string(&store.load_events(&session).await.unwrap()).unwrap();
+        assert!(!log.contains(KEY), "{log}");
+        assert!(log.contains("[REDACTED:AWS_ACCESS_KEY]"));
+    }
+
+    #[tokio::test]
+    async fn a_session_runs_one_turn_at_a_time() {
+        let ws = tempfile::tempdir().unwrap();
+        let (engine, store) = scripted(vec![vec![], vec![]]);
+        let session = engine.create_session(ws.path(), None, None).await.unwrap();
+        let guard = engine.claim_session(&session).await.unwrap();
+        assert!(matches!(
+            engine.run_turn(&session, "second", None).await,
+            Err(EngineError::SessionBusy(_))
+        ));
+        assert_eq!(store.load_events(&session).await.unwrap().len(), 1);
+        engine.run_claimed_turn(guard, "first", None).await.unwrap();
+        engine.run_turn(&session, "third", None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_message_voids_the_pending_approval() {
+        let ws = tempfile::tempdir().unwrap();
+        let (engine, store) = scripted(vec![
+            vec![("bash", json!({ "command": "touch stale" }))],
+            vec![],
+        ]);
+        let session = engine.create_session(ws.path(), None, None).await.unwrap();
+        let paused = engine.run_turn(&session, "go", None).await.unwrap();
+        let TurnOutcome::PausedForApproval { approval, .. } = paused else {
+            panic!("expected a pause");
+        };
+        engine.run_turn(&session, "never mind", None).await.unwrap();
+        assert!(matches!(
+            engine
+                .resolve_approval(&session, &approval.approval_id, true, "me", None, None)
+                .await,
+            Err(EngineError::ApprovalNotFound { .. })
+        ));
+        assert!(!ws.path().join("stale").exists());
+        store.verify_session_chain(&session).await.unwrap();
     }
 }

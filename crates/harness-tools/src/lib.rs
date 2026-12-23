@@ -15,8 +15,7 @@ use async_trait::async_trait;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::sinks::UTF8;
 use grep_searcher::SearcherBuilder;
-use harness_policy::resolve_normalized_path;
-use harness_policy::NetworkAccess;
+use harness_policy::{is_secret_env_file, resolve_normalized_path, NetworkAccess};
 use harness_proto::{ToolCall, ToolDefinition, ToolSource};
 use harness_sandbox::{CommandSpec, SandboxDriver};
 use ignore::overrides::OverrideBuilder;
@@ -563,7 +562,7 @@ impl ToolHandler for GrepSearchTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "grep_search".into(),
-            description: "Blazing-fast regex search across workspace files (powered by embedded ripgrep crates, honoring `.gitignore`).".into(),
+            description: "Blazing-fast regex search across workspace files (powered by embedded ripgrep crates, honoring `.gitignore` and skipping secret `.env` files).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -626,6 +625,9 @@ impl ToolHandler for GrepSearchTool {
 
                 for dent in wb.build().flatten() {
                     if !dent.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                        continue;
+                    }
+                    if dent.file_name().to_str().is_some_and(is_secret_env_file) {
                         continue;
                     }
                     files_scanned += 1;
@@ -708,7 +710,7 @@ impl ToolHandler for BashTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "bash".into(),
-            description: "Execute a shell command inside the workspace OS sandbox with automatic secret environment stripping. Commands run without network access, including localhost, unless `network` is true, which may need approval.".into(),
+            description: "Execute a shell command inside the workspace OS sandbox with automatic secret environment stripping. Read-only commands run at once; others may need approval. Commands run without network access, including localhost, unless `network` is true, which may need approval.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -904,6 +906,20 @@ mod tests {
             .await;
         assert!(!grep_res.is_error);
         assert!(grep_res.output.contains("src/hello.rs:2:"));
+
+        // Secret files are skipped, even when the glob asks for them.
+        std::fs::write(dir.path().join(".env"), "enterprise harness").unwrap();
+        for glob in ["*", ".env"] {
+            let call = ToolCall {
+                id: "c3b".into(),
+                name: "grep_search".into(),
+                arguments: json!({ "pattern": "enterprise", "glob": glob }).to_string(),
+                item_id: None,
+                extra: None,
+            };
+            let found = GrepSearchTool.execute(&call, &ctx).await.output;
+            assert!(!found.contains(".env:"), "{found}");
+        }
 
         // 4. Read file
         let read_res = reg

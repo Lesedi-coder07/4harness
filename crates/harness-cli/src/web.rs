@@ -82,6 +82,17 @@ pub struct WebArgs {
     /// Network access for `bash` commands that request it (default: `ask`, or `deny` for `serve`).
     #[arg(long, env = "HARNESS_BASH_NETWORK", value_enum, global = true)]
     pub bash_network: Option<Access>,
+
+    /// Command prefixes that run without asking, such as `cargo test`. Read-only commands
+    /// never ask.
+    #[arg(
+        long,
+        env = "HARNESS_BASH_ALLOW",
+        value_name = "PREFIX",
+        value_delimiter = ',',
+        global = true
+    )]
+    pub bash_allow: Vec<String>,
 }
 
 impl WebArgs {
@@ -115,8 +126,9 @@ impl WebArgs {
 }
 
 /// Settings that a project's `.env` may not set. Opening an untrusted repository must not
-/// loosen network rules, send the operator's prompts or API key to another server (directly
-/// or through a proxy), or point at a different global config file that would do either.
+/// loosen network or approval rules, move the audit log, choose the daemon's token, send the
+/// operator's prompts or API key to another server (directly or through a proxy), or point at a
+/// different global config file that would do any of these.
 pub fn operator_only(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     key.starts_with("HARNESS_WEB")
@@ -130,6 +142,10 @@ pub fn operator_only(key: &str) -> bool {
                 | "ALL_PROXY"
                 | "NO_PROXY"
                 | "HARNESS_BASH_NETWORK"
+                | "HARNESS_BASH_ALLOW"
+                | "HARNESS_DB_PATH"
+                | "HARNESS_BIND"
+                | "HARNESS_SERVER_TOKEN"
                 | "HARNESS_HOME"
                 | "XDG_CONFIG_HOME"
                 | "HOME"

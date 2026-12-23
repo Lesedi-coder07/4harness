@@ -1,6 +1,7 @@
 //! `4harness` — Single-binary Enterprise Agent CLI, interactive TUI, and HTTP+SSE daemon.
 
 mod endpoint;
+mod state;
 mod tui;
 mod web;
 
@@ -17,7 +18,7 @@ use harness_proto::{
     ApprovalRequest, PolicyDecision, ReasoningEffort, ToolSource, TurnStreamEvent,
 };
 use harness_providers::{ComposedHttpProvider, ModelProvider, ProviderError};
-use harness_sandbox::{select_sandbox, SandboxMode, SeatbeltSandbox};
+use harness_sandbox::{select_sandbox, select_sandbox_protecting, SandboxMode, SeatbeltSandbox};
 use harness_storage::{EventStore, SqliteEventStore};
 use tokio::sync::mpsc;
 
@@ -89,7 +90,7 @@ struct Cli {
     #[arg(short, long, global = true)]
     workspace: Option<PathBuf>,
 
-    /// SQLite event-store path (defaults to `<workspace>/.harness/state.db`).
+    /// SQLite event-store path (defaults to a file per workspace in `~/.config/harness/state`).
     #[arg(long, env = "HARNESS_DB_PATH", global = true)]
     db: Option<PathBuf>,
 
@@ -100,7 +101,7 @@ struct Cli {
     #[command(flatten)]
     web: web::WebArgs,
 
-    /// Automatically approve human-in-the-loop prompts (for non-interactive CI runs).
+    /// Automatically approve every human-in-the-loop prompt (for throwaway CI environments).
     #[arg(short = 'y', long, global = true)]
     yes: bool,
 
@@ -171,6 +172,11 @@ enum SessionCommands {
 #[tokio::main]
 async fn main() -> Result<()> {
     let project_env = load_env_files();
+    tokio::spawn(async {
+        let signal = harness_sandbox::termination_signal().await;
+        harness_sandbox::kill_running_commands();
+        std::process::exit(128 + signal);
+    });
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     let endpoint = || resolve_endpoint(&cli, &matches, &project_env);
@@ -193,10 +199,12 @@ async fn main() -> Result<()> {
     }
 
     let workspace = resolve_workspace(cli.workspace.as_deref())?;
-    let db_path = cli
-        .db
-        .clone()
-        .unwrap_or_else(|| workspace.join(".harness").join("state.db"));
+    let db_path = match (&cli.db, &cli.command) {
+        (Some(path), _) => path.clone(),
+        // Needs no database, so it must not fail for want of one.
+        (None, Some(Commands::Tools { .. })) => PathBuf::new(),
+        (None, _) => state::default_db_path(global_config_dir().as_deref(), &workspace)?,
+    };
 
     if use_tui {
         let session = match &cli.command {
@@ -231,6 +239,10 @@ async fn main() -> Result<()> {
         }
         (Some(Commands::Serve { bind }), _) => {
             let endpoint = endpoint()?;
+            let (token, token_source) = state::server_token(
+                global_config_dir().as_deref(),
+                std::env::var(state::TOKEN_ENV).ok(),
+            )?;
             let (engine, _) = build_live_engine(&cli, &endpoint, &db_path)?;
             let listener = tokio::net::TcpListener::bind(bind).await?;
             println!(
@@ -238,14 +250,15 @@ async fn main() -> Result<()> {
                  {DIM}Model:{RESET}     {} ({})\n  \
                  {DIM}Sandbox:{RESET}   {}\n  \
                  {DIM}Workspace:{RESET} {}\n  \
-                 {DIM}Store:{RESET}     {}",
+                 {DIM}Store:{RESET}     {}\n  \
+                 {DIM}Token:{RESET}     {token_source}",
                 endpoint.model,
                 endpoint.name,
                 engine.sandbox_driver_name(),
                 workspace.display(),
                 db_path.display()
             );
-            harness_server::serve(listener, engine, workspace).await?;
+            harness_server::serve(listener, engine, workspace, &token).await?;
             return Ok(());
         }
         (Some(Commands::Run { prompt, session }), _) => {
@@ -375,13 +388,17 @@ fn assemble_engine(
     provider: Arc<dyn ModelProvider>,
 ) -> Result<Arc<HarnessEngine>> {
     let store = Arc::new(SqliteEventStore::open(db_path)?);
-    let sandbox = select_sandbox(cli.sandbox.into());
+    let protected_paths = state::protected_paths(global_config_dir().as_deref(), db_path);
+    let sandbox = select_sandbox_protecting(cli.sandbox.into(), protected_paths.clone());
     let bash_network = bash_network(cli);
     let web_policy = cli.web.policy()?;
     let tools = cli.web.build_tools(&web_policy, endpoint)?;
     let policy = EnterprisePolicyEngine::new(PolicyConfig {
         bash_network,
         bash_network_enforced: sandbox.enforces_network_isolation(),
+        bash_allow: cli.web.bash_allow.clone(),
+        secret_files_enforced: sandbox.enforces_secret_files(),
+        protected_paths,
         ..PolicyConfig::default()
     })
     .with_web_policy(web_policy);
@@ -926,6 +943,9 @@ mod tests {
             "HARNESS_WEB",
             "HARNESS_WEB_ALLOW",
             "HARNESS_BASH_NETWORK",
+            "HARNESS_BASH_ALLOW",
+            "HARNESS_DB_PATH",
+            "HARNESS_SERVER_TOKEN",
             "HARNESS_HOME",
             "OPENAI_BASE_URL",
             "HARNESS_ENDPOINT",

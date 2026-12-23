@@ -11,7 +11,10 @@ use harness_proto::{
     verify_hash_chain, ApprovalRequest, EventEnvelope, Message, SessionEvent, SessionId,
     SessionStatus, SessionSummary, GENESIS_HASH,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+
+/// Stored in SQLite's `user_version`.
+const SCHEMA_VERSION: i64 = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -26,6 +29,9 @@ pub enum StorageError {
 
     #[error("session `{0}` not found")]
     SessionNotFound(String),
+
+    #[error("database schema version {0} is newer than this version of 4Harness supports")]
+    NewerSchema(i64),
 
     #[error("audit chain integrity failure for session `{session_id}`: {reason}")]
     IntegrityViolation { session_id: String, reason: String },
@@ -71,6 +77,13 @@ pub trait EventStore: Send + Sync {
         session_id: &str,
     ) -> Result<Vec<ApprovalRequest>, StorageError>;
 
+    /// Drops the session's pending approvals and returns their IDs.
+    async fn discard_pending_approvals(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<String>, StorageError>;
+
+    /// Checks the hash chain, and that it ends at the last event that was appended.
     async fn verify_session_chain(&self, session_id: &str) -> Result<usize, StorageError>;
 }
 
@@ -95,6 +108,18 @@ impl SqliteEventStore {
         Ok(store)
     }
 
+    /// Copies the database at `from`, including anything still in its write-ahead log.
+    pub fn copy(from: &Path, to: &Path) -> Result<(), StorageError> {
+        let partial = to.with_extension("partial");
+        let _ = std::fs::remove_file(&partial);
+        Connection::open(from)?.execute(
+            "VACUUM INTO ?1",
+            params![partial.to_string_lossy().into_owned()],
+        )?;
+        std::fs::rename(&partial, to)?;
+        Ok(())
+    }
+
     pub fn in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
         let store = Self {
@@ -112,7 +137,18 @@ impl SqliteEventStore {
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
+            -- A pending approval holds the command as written, which may include a secret.
+            PRAGMA secure_delete = ON;
+            ",
+        )?;
 
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StorageError::NewerSchema(version));
+        }
+        tx.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS sessions (
                 session_id TEXT PRIMARY KEY,
                 workspace_root TEXT NOT NULL,
@@ -142,6 +178,24 @@ impl SqliteEventStore {
             );
             ",
         )?;
+        if version < 1 {
+            // Where each chain ends, so that removing its last events is noticed.
+            tx.execute_batch(
+                "
+                ALTER TABLE sessions ADD COLUMN head_seq INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE sessions ADD COLUMN head_hash TEXT NOT NULL DEFAULT '';
+                UPDATE sessions SET (head_seq, head_hash) = (
+                    SELECT seq, event_hash FROM session_events e
+                    WHERE e.session_id = sessions.session_id
+                    ORDER BY seq DESC LIMIT 1
+                ) WHERE EXISTS (
+                    SELECT 1 FROM session_events e WHERE e.session_id = sessions.session_id
+                );
+                ",
+            )?;
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -158,6 +212,7 @@ impl SqliteEventStore {
             )
             .optional()?;
 
+        check_head(conn, session_id, last.as_ref())?;
         let (next_seq, prev_hash) = match last {
             Some((seq, hash)) => (seq + 1, hash),
             None => (1, GENESIS_HASH.to_string()),
@@ -182,12 +237,87 @@ impl SqliteEventStore {
         )?;
 
         conn.execute(
-            "UPDATE sessions SET updated_at = ?1 WHERE session_id = ?2",
-            params![ts_str, session_id],
+            "UPDATE sessions SET updated_at = ?1, head_seq = ?2, head_hash = ?3
+             WHERE session_id = ?4",
+            params![ts_str, envelope.seq as i64, envelope.event_hash, session_id],
         )?;
 
         Ok(envelope)
     }
+
+    fn load_events_sync(
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<Vec<EventEnvelope>, StorageError> {
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StorageError::SessionNotFound(session_id.to_string()));
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT seq, event_id, timestamp, prev_hash, event_hash, payload_json
+             FROM session_events
+             WHERE session_id = ?1
+             ORDER BY seq ASC",
+        )?;
+
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+
+        let mut events = Vec::new();
+        for row in rows {
+            let (seq, event_id, ts_str, prev_hash, event_hash, payload_json) = row?;
+            let event: SessionEvent = serde_json::from_str(&payload_json)?;
+            events.push(EventEnvelope {
+                seq,
+                event_id,
+                session_id: session_id.to_string(),
+                timestamp: parse_rfc3339(&ts_str),
+                prev_hash,
+                event_hash,
+                event,
+            });
+        }
+        Ok(events)
+    }
+}
+
+/// Fails if the session's last event is not the one recorded when it was appended.
+fn check_head(
+    conn: &Connection,
+    session_id: &str,
+    last: Option<&(u64, String)>,
+) -> Result<(), StorageError> {
+    let head: (i64, String) = conn.query_row(
+        "SELECT head_seq, head_hash FROM sessions WHERE session_id = ?1",
+        params![session_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (seq, hash) = last.map_or((0, ""), |(seq, hash)| (*seq as i64, hash.as_str()));
+    if (seq, hash) != (head.0, head.1.as_str()) {
+        return Err(StorageError::IntegrityViolation {
+            session_id: session_id.to_string(),
+            reason: format!(
+                "the log ends at seq {seq}, but seq {} was the last event recorded",
+                head.0
+            ),
+        });
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -200,22 +330,25 @@ impl EventStore for SqliteEventStore {
         system_prompt: Option<&str>,
     ) -> Result<EventEnvelope, StorageError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
-        conn.execute(
+        tx.execute(
             "INSERT INTO sessions (session_id, workspace_root, model, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![session_id, workspace_root, model, now, now],
         )?;
 
-        Self::append_event_sync(
-            &conn,
+        let envelope = Self::append_event_sync(
+            &tx,
             session_id,
             SessionEvent::SessionCreated {
                 workspace_root: workspace_root.to_string(),
                 model: model.to_string(),
                 system_prompt: system_prompt.map(ToOwned::to_owned),
             },
-        )
+        )?;
+        tx.commit()?;
+        Ok(envelope)
     }
 
     async fn session_exists(&self, session_id: &str) -> Result<bool, StorageError> {
@@ -326,7 +459,8 @@ impl EventStore for SqliteEventStore {
         event: SessionEvent,
     ) -> Result<EventEnvelope, StorageError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let exists: Option<i64> = conn
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM sessions WHERE session_id = ?1",
                 params![session_id],
@@ -336,55 +470,14 @@ impl EventStore for SqliteEventStore {
         if exists.is_none() {
             return Err(StorageError::SessionNotFound(session_id.to_string()));
         }
-        Self::append_event_sync(&conn, session_id, event)
+        let envelope = Self::append_event_sync(&tx, session_id, event)?;
+        tx.commit()?;
+        Ok(envelope)
     }
 
     async fn load_events(&self, session_id: &str) -> Result<Vec<EventEnvelope>, StorageError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM sessions WHERE session_id = ?1",
-                params![session_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if exists.is_none() {
-            return Err(StorageError::SessionNotFound(session_id.to_string()));
-        }
-
-        let mut stmt = conn.prepare(
-            "SELECT seq, event_id, timestamp, prev_hash, event_hash, payload_json
-             FROM session_events
-             WHERE session_id = ?1
-             ORDER BY seq ASC",
-        )?;
-
-        let rows = stmt.query_map(params![session_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)? as u64,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })?;
-
-        let mut events = Vec::new();
-        for row in rows {
-            let (seq, event_id, ts_str, prev_hash, event_hash, payload_json) = row?;
-            let event: SessionEvent = serde_json::from_str(&payload_json)?;
-            events.push(EventEnvelope {
-                seq,
-                event_id,
-                session_id: session_id.to_string(),
-                timestamp: parse_rfc3339(&ts_str),
-                prev_hash,
-                event_hash,
-                event,
-            });
-        }
-        Ok(events)
+        Self::load_events_sync(&conn, session_id)
     }
 
     async fn save_pending_approval(&self, approval: &ApprovalRequest) -> Result<(), StorageError> {
@@ -444,12 +537,30 @@ impl EventStore for SqliteEventStore {
         Ok(out)
     }
 
+    async fn discard_pending_approvals(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare("DELETE FROM pending_approvals WHERE session_id = ?1 RETURNING approval_id")?;
+        let ids = stmt
+            .query_map(params![session_id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids)
+    }
+
     async fn verify_session_chain(&self, session_id: &str) -> Result<usize, StorageError> {
-        let events = self.load_events(session_id).await?;
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        // One snapshot, so an append by another process is not mistaken for tampering.
+        let tx = conn.unchecked_transaction()?;
+        let events = Self::load_events_sync(&tx, session_id)?;
         verify_hash_chain(&events).map_err(|reason| StorageError::IntegrityViolation {
             session_id: session_id.to_string(),
             reason,
         })?;
+        let last = events.last().map(|e| (e.seq, e.event_hash.clone()));
+        check_head(&tx, session_id, last.as_ref())?;
         Ok(events.len())
     }
 }
@@ -625,5 +736,78 @@ mod tests {
         let msgs = reconstruct_messages(&events, "Sys");
         assert_eq!(msgs.len(), 5);
         assert_eq!(msgs[3].tool_call_id.as_deref(), Some("call_orphan"));
+    }
+
+    fn message(content: &str) -> SessionEvent {
+        SessionEvent::UserMessage {
+            turn_id: "t".into(),
+            content: content.into(),
+            redactions_applied: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_the_last_events_is_detected() {
+        let store = SqliteEventStore::in_memory().unwrap();
+        store.create_session("s", "/ws", "m", None).await.unwrap();
+        for i in 0..3 {
+            store
+                .append_event("s", message(&i.to_string()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.verify_session_chain("s").await.unwrap(), 4);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM session_events WHERE seq > 2", [])
+            .unwrap();
+        assert!(matches!(
+            store.verify_session_chain("s").await,
+            Err(StorageError::IntegrityViolation { .. })
+        ));
+        // Appending must not repair the record of where the log ended.
+        assert!(store.append_event("s", message("more")).await.is_err());
+        assert!(store.verify_session_chain("s").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn version_0_databases_are_copied_and_upgraded() {
+        let dir = std::env::temp_dir().join(format!("harness-storage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old.db"), dir.join("new.db"));
+        {
+            let store = SqliteEventStore::open(&old).unwrap();
+            store.create_session("s", "/ws", "m", None).await.unwrap();
+            store.append_event("s", message("hi")).await.unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "ALTER TABLE sessions DROP COLUMN head_seq;
+                     ALTER TABLE sessions DROP COLUMN head_hash;
+                     PRAGMA user_version = 0;",
+                )
+                .unwrap();
+            // Copied while still open elsewhere, with its write-ahead log not yet merged.
+            SqliteEventStore::copy(&old, &new).unwrap();
+        }
+        for _ in 0..2 {
+            let store = SqliteEventStore::open(&new).unwrap();
+            let before = store.verify_session_chain("s").await.unwrap();
+            store.append_event("s", message("again")).await.unwrap();
+            assert_eq!(store.verify_session_chain("s").await.unwrap(), before + 1);
+        }
+        Connection::open(&new)
+            .unwrap()
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        assert!(matches!(
+            SqliteEventStore::open(&new),
+            Err(StorageError::NewerSchema(99))
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
