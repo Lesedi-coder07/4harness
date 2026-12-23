@@ -1,4 +1,4 @@
-//! Headless HTTP + SSE daemon (`harness serve`) and language-agnostic outbound
+//! Headless HTTP + SSE daemon (`4harness serve`) and language-agnostic outbound
 //! remote worker task-queue coordinator.
 
 use std::collections::HashMap;
@@ -318,6 +318,7 @@ struct RunTurnRequest {
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // Built once per turn, so size is irrelevant.
 enum TurnHttpResponse {
     Completed {
         session_id: String,
@@ -561,6 +562,7 @@ mod tests {
                         name: "lookup_customer_tier".into(),
                         arguments: json!({ "org_id": "acme_enterprise" }).to_string(),
                         item_id: None,
+                        extra: None,
                     }],
                     reasoning_items: vec![],
                     usage: TokenUsage::default(),

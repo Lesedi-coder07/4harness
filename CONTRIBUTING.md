@@ -1,6 +1,6 @@
-# Contributing to Harness
+# Contributing to 4Harness
 
-Thanks for contributing to Harness!
+Thanks for contributing to 4Harness!
 
 ## Development Prerequisites
 

@@ -3,7 +3,7 @@ name = "harness-sandbox"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-trust command sandboxing (macOS Seatbelt, Linux bubblewrap, and secret-scrubbed process isolation) for Harness."
+description = "Zero-trust command sandboxing (macOS Seatbelt, Linux bubblewrap, and secret-scrubbed process isolation) for 4Harness."
 
 [dependencies]
 async-trait.workspace = true

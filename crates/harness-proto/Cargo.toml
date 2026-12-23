@@ -3,7 +3,7 @@ name = "harness-proto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Canonical wire protocol, event-sourcing schemas, and SHA-256 hash-chain primitives for Harness."
+description = "Canonical wire protocol, event-sourcing schemas, and SHA-256 hash-chain primitives for 4Harness."
 
 [dependencies]
 chrono.workspace = true

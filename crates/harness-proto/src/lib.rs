@@ -62,6 +62,9 @@ pub struct ReasoningItem {
     pub summary: Vec<ReasoningSummaryPart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_content: Option<String>,
+    /// Endpoint that produced this item. It is only ever sent back to that endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// A normalized conversation message independent of any vendor LLM SDK.
@@ -179,6 +182,17 @@ pub struct ToolCall {
     /// Optional provider output-item identifier (e.g. OpenAI Responses `fc_...` ID).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
+    /// Opaque provider data that must be returned with this call (e.g. Gemini signatures).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<ProviderExtra>,
+}
+
+/// Provider data the harness stores without interpreting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderExtra {
+    /// Endpoint that produced it. It is only ever sent back to that endpoint.
+    pub origin: String,
+    pub content: serde_json::Value,
 }
 
 impl ToolCall {

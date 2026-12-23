@@ -1,11 +1,16 @@
 //! Governance policy engine and linear-time `O(n)` DLP secret redactor.
 
+mod web;
+
 use std::path::{Component, Path, PathBuf};
 
 use aho_corasick::AhoCorasick;
 use harness_proto::{PolicyDecision, ToolCall};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use url::Url;
+
+pub use web::{ip_allowed, NetworkAccess, WebPolicy};
 
 /// Linear-time secret redactor using an `AhoCorasick` prefix pre-filter so clean
 /// text incurs near-zero overhead while leaked API keys, tokens, JWTs, and PEM blocks
@@ -105,6 +110,13 @@ pub struct PolicyConfig {
     pub enforce_workspace_boundary: bool,
     pub block_dotenv_reads: bool,
     pub require_approval_for_destructive_bash: bool,
+    /// Network access for `bash` commands that request it with `"network": true`.
+    #[serde(default)]
+    pub bash_network: NetworkAccess,
+    /// Set when the sandbox cuts network access at the OS level. Otherwise commands that look
+    /// like they use the network are gated by pattern, which is best effort only.
+    #[serde(default)]
+    pub bash_network_enforced: bool,
 }
 
 impl Default for PolicyConfig {
@@ -113,6 +125,8 @@ impl Default for PolicyConfig {
             enforce_workspace_boundary: true,
             block_dotenv_reads: true,
             require_approval_for_destructive_bash: true,
+            bash_network: NetworkAccess::default(),
+            bash_network_enforced: false,
         }
     }
 }
@@ -125,6 +139,9 @@ pub struct EnterprisePolicyEngine {
     config: PolicyConfig,
     deny_bash_patterns: Vec<(Regex, &'static str)>,
     approval_bash_patterns: Vec<(Regex, &'static str)>,
+    network_bash_pattern: Regex,
+    web: WebPolicy,
+    redactor: SecretRedactor,
 }
 
 impl Default for EnterprisePolicyEngine {
@@ -186,6 +203,46 @@ impl EnterprisePolicyEngine {
             config,
             deny_bash_patterns,
             approval_bash_patterns,
+            network_bash_pattern: Regex::new(
+                r"(?i)\b(?:curl|wget|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|dig|nslookup)\b|/dev/(?:tcp|udp)/|\bhttps?://|\bgit\s+(?:push|pull|fetch|clone)\b",
+            )
+            .unwrap(),
+            web: WebPolicy::default(),
+            redactor: SecretRedactor::new(),
+        }
+    }
+
+    pub fn with_web_policy(mut self, web: WebPolicy) -> Self {
+        self.web = web;
+        self
+    }
+
+    /// Refuses outbound web arguments that contain a recognizable credential, including
+    /// one hidden behind percent-encoding.
+    fn check_outbound(&self, args: &serde_json::Value) -> PolicyDecision {
+        let raw = args.to_string();
+        let decoded = percent_encoding::percent_decode_str(&raw).decode_utf8_lossy();
+        if self.redactor.redact(&raw).1 + self.redactor.redact(&decoded).1 > 0 {
+            return PolicyDecision::Deny {
+                reason: "request contains what looks like a secret; it was not sent".into(),
+            };
+        }
+        PolicyDecision::Allow
+    }
+
+    fn check_bash_network(&self, args: &serde_json::Value, command: &str) -> PolicyDecision {
+        let requested = args.get("network").and_then(|v| v.as_bool()) == Some(true);
+        if requested {
+            self.config
+                .bash_network
+                .decide("command requests network access")
+        } else if !self.config.bash_network_enforced && self.network_bash_pattern.is_match(command)
+        {
+            self.config
+                .bash_network
+                .decide("command appears to use the network")
+        } else {
+            PolicyDecision::Allow
         }
     }
 
@@ -256,18 +313,41 @@ impl PolicyEngine for EnterprisePolicyEngine {
                     }
                 }
 
-                if self.config.require_approval_for_destructive_bash {
-                    for (re, reason) in &self.approval_bash_patterns {
-                        if re.is_match(command) {
-                            return PolicyDecision::RequireApproval {
-                                reason: (*reason).to_string(),
-                            };
-                        }
-                    }
+                let network = self.check_bash_network(&args, command);
+                if matches!(network, PolicyDecision::Deny { .. }) {
+                    return network;
                 }
 
-                PolicyDecision::Allow
+                // One approval covers the whole command, so the operator must see every reason.
+                let mut reasons: Vec<&str> = Vec::new();
+                if self.config.require_approval_for_destructive_bash {
+                    let matched = self.approval_bash_patterns.iter();
+                    reasons.extend(matched.filter(|(re, _)| re.is_match(command)).map(|r| r.1));
+                }
+                if let PolicyDecision::RequireApproval { reason } = &network {
+                    reasons.push(reason);
+                }
+                if reasons.is_empty() {
+                    PolicyDecision::Allow
+                } else {
+                    PolicyDecision::RequireApproval {
+                        reason: reasons.join("; "),
+                    }
+                }
             }
+            "web_fetch" => {
+                let outbound = self.check_outbound(&args);
+                if outbound != PolicyDecision::Allow {
+                    return outbound;
+                }
+                match args.get("url").and_then(|v| v.as_str()).map(Url::parse) {
+                    Some(Ok(url)) => self.web.check_url(&url),
+                    _ => PolicyDecision::Deny {
+                        reason: "web_fetch needs a valid absolute `url`".into(),
+                    },
+                }
+            }
+            "web_search" => self.check_outbound(&args),
             _ => PolicyDecision::Allow,
         }
     }
@@ -313,6 +393,7 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn redacts_openai_aws_github_and_pem_secrets() {
@@ -338,6 +419,7 @@ mod tests {
             name: "read_file".into(),
             arguments: r#"{"path":"../../etc/passwd"}"#.into(),
             item_id: None,
+            extra: None,
         };
         assert!(matches!(
             engine.evaluate(&escape_call, &tmp),
@@ -349,6 +431,7 @@ mod tests {
             name: "read_file".into(),
             arguments: r#"{"path":".env"}"#.into(),
             item_id: None,
+            extra: None,
         };
         assert!(matches!(
             engine.evaluate(&dotenv_call, &tmp),
@@ -360,6 +443,7 @@ mod tests {
             name: "read_file".into(),
             arguments: r#"{"path":".env.example"}"#.into(),
             item_id: None,
+            extra: None,
         };
         assert_eq!(engine.evaluate(&example_call, &tmp), PolicyDecision::Allow);
     }
@@ -374,6 +458,7 @@ mod tests {
             name: "bash".into(),
             arguments: r#"{"command":"git push --force origin main"}"#.into(),
             item_id: None,
+            extra: None,
         };
         assert!(matches!(
             engine.evaluate(&force_push, ws),
@@ -385,10 +470,102 @@ mod tests {
             name: "bash".into(),
             arguments: r#"{"command":"cat ~/.ssh/id_ed25519"}"#.into(),
             item_id: None,
+            extra: None,
         };
         assert!(matches!(
             engine.evaluate(&ssh_steal, ws),
             PolicyDecision::Deny { .. }
         ));
+    }
+
+    fn evaluate(engine: &EnterprisePolicyEngine, name: &str, args: serde_json::Value) -> String {
+        let call = ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            arguments: args.to_string(),
+            item_id: None,
+            extra: None,
+        };
+        match engine.evaluate(&call, Path::new("/tmp")) {
+            PolicyDecision::Allow => "allow".into(),
+            PolicyDecision::RequireApproval { reason } => format!("ask: {reason}"),
+            PolicyDecision::Deny { reason } => format!("deny: {reason}"),
+        }
+    }
+
+    #[test]
+    fn web_requests_never_carry_secrets() {
+        let engine = EnterprisePolicyEngine::default();
+        let key = "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+        let encoded = key.replace('-', "%2D");
+        for (tool, args) in [
+            (
+                "web_fetch",
+                json!({ "url": format!("https://docs.rs/?q={key}") }),
+            ),
+            (
+                "web_fetch",
+                json!({ "url": format!("https://docs.rs/?q={encoded}") }),
+            ),
+            ("web_search", json!({ "query": format!("what is {key}") })),
+        ] {
+            assert!(evaluate(&engine, tool, args).starts_with("deny: request contains"));
+        }
+        assert_eq!(
+            evaluate(&engine, "web_search", json!({ "query": "tokio select" })),
+            "allow"
+        );
+        assert_eq!(
+            evaluate(
+                &engine,
+                "web_fetch",
+                json!({ "url": "https://docs.rs/tokio" })
+            ),
+            "allow"
+        );
+        assert!(evaluate(&engine, "web_fetch", json!({ "url": "/tokio" })).starts_with("deny"));
+        assert!(evaluate(&engine, "web_fetch", json!({})).starts_with("deny"));
+    }
+
+    #[test]
+    fn bash_network_follows_the_configured_access() {
+        let engine = |bash_network, bash_network_enforced| {
+            EnterprisePolicyEngine::new(PolicyConfig {
+                bash_network,
+                bash_network_enforced,
+                ..PolicyConfig::default()
+            })
+        };
+        let online = json!({ "command": "cargo add serde", "network": true });
+        let curl = json!({ "command": "curl https://example.com" });
+        let local = json!({ "command": "cargo test" });
+
+        let ask = engine(NetworkAccess::Ask, true);
+        assert_eq!(
+            evaluate(&ask, "bash", online.clone()),
+            "ask: command requests network access"
+        );
+        // The sandbox blocks it, so there is nothing to approve.
+        assert_eq!(evaluate(&ask, "bash", curl.clone()), "allow");
+        assert_eq!(evaluate(&ask, "bash", local.clone()), "allow");
+
+        let unenforced = engine(NetworkAccess::Ask, false);
+        assert!(evaluate(&unenforced, "bash", curl.clone()).starts_with("ask"));
+        assert_eq!(evaluate(&unenforced, "bash", local), "allow");
+
+        let deny = engine(NetworkAccess::Deny, true);
+        assert!(evaluate(&deny, "bash", online.clone()).starts_with("deny"));
+        assert_eq!(
+            evaluate(&engine(NetworkAccess::Allow, true), "bash", online),
+            "allow"
+        );
+
+        let both = json!({ "command": "sudo apt update", "network": true });
+        assert!(evaluate(&ask, "bash", both.clone()).ends_with("; command requests network access"));
+        assert!(evaluate(&deny, "bash", both).starts_with("deny"));
+
+        let hidden = json!({ "command": "rm -rf build; sudo reboot" });
+        let reasons = evaluate(&ask, "bash", hidden);
+        assert!(reasons.contains("rm -rf") && reasons.contains("sudo"));
     }
 }

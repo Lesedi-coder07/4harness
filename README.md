@@ -2,13 +2,14 @@
 
 **100% Pure-Rust Enterprise AI Agent Runtime — single-binary speed, OS kernel sandboxing, and tamper-evident audit logs.**
 
-Harness compiles into **one zero-dependency 13 MB Rust binary (`harness`)** that runs interactively on developer laptops (`<5ms` startup, SQLite WAL, macOS Seatbelt OS sandboxing) **and** runs headlessly as an HTTP + SSE daemon (`harness serve`) inside self-hosted enterprise VPCs.
+4Harness compiles into **one zero-dependency 13 MB Rust binary (`4harness`)** that runs interactively on developer laptops (`<5ms` startup, SQLite WAL, macOS Seatbelt OS sandboxing) **and** runs headlessly as an HTTP + SSE daemon (`4harness serve`) inside self-hosted enterprise VPCs.
 
 ---
 
 ## Highlights (v0.1.0)
 
-- **Zero-Ceremony OpenAI Platform Support:** Export `OPENAI_API_KEY` from [platform.openai.com](https://platform.openai.com/api-keys) and run immediately. Supports both OpenAI **Chat Completions (`/v1/chat/completions`)** and **Responses (`/v1/responses`)** streaming SSE dialects, plus Azure OpenAI and OpenAI-compatible VPC gateways (`OPENAI_BASE_URL`).
+- **Zero-Ceremony OpenAI Platform Support:** Export `OPENAI_API_KEY` from [platform.openai.com](https://platform.openai.com/api-keys) and run immediately. Supports both OpenAI **Chat Completions (`/v1/chat/completions`)** and **Responses (`/v1/responses`)** streaming SSE dialects.
+- **Private Cloud and Self-Hosted Models:** Named endpoints for Azure OpenAI, Amazon Bedrock, Google Vertex AI, vLLM, Ollama, and internal gateways, with short-lived tokens, private certificate authorities, and mutual TLS. See [Private Cloud and Self-Hosted Models](#private-cloud-and-self-hosted-models).
 - **6 Native Rust Fast-Path Tools (Zero External Binaries Required):**
   | Tool | Implementation |
   | :--- | :--- |
@@ -18,27 +19,28 @@ Harness compiles into **one zero-dependency 13 MB Rust binary (`harness`)** that
   | `write_file` | Workspace-confined atomic writer with unified diff preview |
   | `edit_file` | Exact + whitespace-normalized fuzzy block patcher with colored unified diffs |
   | `bash` | OS-sandboxed command runner with timeout enforcement and automatic credential env stripping |
+- **Governed Web Access:** `web_fetch` reads one page as Markdown and `web_search` finds pages with citations. See [Web Access](#web-access).
 - **Defense-in-Depth Enterprise Security:**
   - **Child Env Secret Stripping:** `OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`, and `*_API_KEY` / `*_SECRET` variables are stripped from every `bash` tool subprocess—prompt injection running `env` cannot exfiltrate host credentials.
   - **Linear-Time `O(n)` DLP Redaction:** `Aho-Corasick` pre-filtered regex pipeline scrubs leaked API keys, AWS keys, GitHub PATs, Slack tokens, JWTs, and PEM private keys before tool outputs reach external LLMs or persisted logs.
-  - **OS Kernel Sandboxing:** Dynamic macOS Seatbelt (`sandbox-exec`) profile restricts filesystem writes strictly to the workspace + temp directories and denies reads to `~/.ssh`, `~/.aws`, and `~/.gnupg`.
+  - **OS Kernel Sandboxing:** Dynamic macOS Seatbelt (`sandbox-exec`) profile restricts filesystem writes strictly to the workspace + temp directories and denies reads to `~/.ssh`, `~/.gnupg`, `~/.config/harness`, and the AWS, Azure, and Google Cloud credential directories.
   - **Stateless Human-in-the-Loop (HITL) Gates:** Destructive commands (`git push --force`, `rm -rf`, `kubectl apply`, `terraform destroy`, `sudo`) pause execution cleanly without holding open sockets until approved.
-  - **SHA-256 Hash-Chained Audit Trail:** Every session event in SQLite WAL is cryptographically linked (`prev_hash` → `event_hash`) and verifiable via `harness sessions verify <id>`.
-- **Language-Agnostic HTTP + SSE Control Plane & Worker Queue (`harness serve`):** Any internal service (Rust, Python, Go, TypeScript, `curl`) can create sessions, stream SSE turns, resolve HITL approvals, or attach remote tool workers over plain HTTP + JSON + SSE.
+  - **SHA-256 Hash-Chained Audit Trail:** Every session event in SQLite WAL is cryptographically linked (`prev_hash` → `event_hash`) and verifiable via `4harness sessions verify <id>`.
+- **Language-Agnostic HTTP + SSE Control Plane & Worker Queue (`4harness serve`):** Any internal service (Rust, Python, Go, TypeScript, `curl`) can create sessions, stream SSE turns, resolve HITL approvals, or attach remote tool workers over plain HTTP + JSON + SSE.
 
 ---
 
 ## 60-Second Quickstart
 
-### 1. Install the `harness` Command
+### 1. Install the `4harness` Command
 
 ```bash
 ./install.sh
 ```
 
-This runs `cargo install` to put `harness` on your `PATH` (`~/.cargo/bin`), so you can launch it from **any directory** — no need to remember where the repo lives. It also creates a global config file at `~/.config/harness/.env` (override with `$HARNESS_HOME`). Re-run `./install.sh` after pulling updates; `./install.sh --uninstall` removes the binary.
+This runs `cargo install` to put `4harness` on your `PATH` (`~/.cargo/bin`), so you can launch it from **any directory** — no need to remember where the repo lives. It also creates a global config file at `~/.config/harness/.env` (override with `$HARNESS_HOME`). Re-run `./install.sh` after pulling updates; `./install.sh --uninstall` removes the binary.
 
-> Prefer not to install? `cargo build --release` outputs the binary to `./target/release/harness`.
+> Prefer not to install? `cargo build --release` outputs the binary to `./target/release/4harness`.
 
 ### 2. Configure Your OpenAI API Key
 
@@ -51,35 +53,112 @@ export OPENAI_API_KEY="sk-proj-..."
 
 Precedence: shell environment > project `.env` > `~/.config/harness/.env`.
 
+`OPENAI_BASE_URL` is ignored in a project `.env`, because a cloned repository could use it to send your API key to another server. To use a gateway, set it in your shell or `~/.config/harness/.env`, or pass `--base-url`.
+
 Verify your environment, OS sandbox driver, and SQLite WAL store:
 
 ```bash
-harness doctor
+4harness doctor
 ```
 
-### 3. Run One-Shot or Interactive REPL
+### 3. Run One-Shot or the Terminal UI
 
 ```bash
 # One-shot streaming agent run against the current repository
-harness "Inspect the Rust workspace crates and summarize how policy redaction works"
+4harness "Inspect the Rust workspace crates and summarize how policy redaction works"
 
-# Or launch the interactive multi-turn REPL
-harness chat
+# Or launch the interactive terminal UI (plain `4harness` does the same)
+4harness chat
 
 # Choose a specific model or reasoning effort tier (/v1/responses is selected automatically on OpenAI)
-harness --model gpt-6.2-sol --reasoning-effort high "Find all trait definitions using grep_search"
+4harness --model gpt-6.2-sol --reasoning-effort high "Find all trait definitions using grep_search"
 ```
 
-Inside `harness chat`, use `/tools`, `/events`, `/verify` (live SHA-256 audit chain check), `/session`, or `/quit`.
+The terminal UI draws each turn along one vertical line: the gutter names who acted (`you`, `4h`, `read`, `edit`, `run`, `gate`), and a strip above the prompt shows whether it is ready, busy, or waiting at a gate. Gated actions wait for `y` (once), `a` (the same tool and reason, this session), or `n`. Your normal terminal scrollback is kept. Type `/` for the command menu (`/model`, `/effort`, `/key`, `/tools`, `/verify`, `/events`, `/session`, `/new`, `/quit`). `/model` opens a selector of the models your API key can use (type to filter, ↑/↓, enter), and `/model <name>` switches directly. `esc` stops a turn, and `alt+enter` inserts a newline. Use `--plain` for the line-based REPL, which is also used when input or output is not a terminal.
 
 ---
 
-## Headless HTTP + SSE Daemon (`harness serve`)
+## Private Cloud and Self-Hosted Models
+
+Any server with an OpenAI-compatible API (`/chat/completions` or `/responses`) can run the agent. Name your servers in `~/.config/harness/config.toml`:
+
+```toml
+default_endpoint = "ollama"
+
+[endpoints.ollama]
+base_url = "http://localhost:11434/v1"
+model = "qwen3-coder"
+
+[endpoints.azure]
+base_url = "https://YOUR-RESOURCE.openai.azure.com/openai/v1"
+model = "your-deployment"
+dialect = "openai-responses"
+auth = { type = "header_env", header = "api-key", env = "AZURE_OPENAI_API_KEY" }
+```
+
+```bash
+4harness --endpoint azure doctor   # checks the network path, certificates, credentials, and model
+4harness --endpoint azure          # or set HARNESS_ENDPOINT
+4harness --endpoint openai         # OpenAI is always available
+```
+
+[`harness.example.toml`](harness.example.toml) has entries for Ollama, vLLM, Azure (API key or Entra ID), Bedrock, Vertex AI, and gateways.
+
+| Setting | Meaning |
+| :--- | :--- |
+| `base_url` | Required. The part of the URL before `/chat/completions` or `/responses` |
+| `model` | Model or deployment name. `--model` overrides it; `HARNESS_MODEL` applies only if it is missing |
+| `dialect` | `openai-chat` or `openai-responses`. Without it, OpenAI reasoning model names such as `gpt-5` use Responses and the rest use Chat |
+| `auth` | `none` (default), `bearer_env`, `header_env`, or `command` |
+| `ca_file` | PEM bundle for a private certificate authority. The operating system's certificate store is not used |
+| `client_cert_file`, `client_key_file` | PEM client certificate and key for mutual TLS |
+| `read_timeout_secs` | Longest wait for the next data from the server (default 120). Raise it for slow model loads |
+| `api_version` | Azure's `api-version`, only for its older non-`v1` URLs |
+
+`command` runs a program that prints a token, such as `az`, `gcloud`, or `cat` on a mounted secret. The token is reused for `ttl_secs` (default 300) and fetched again if the server rejects it.
+
+Things to know:
+
+- **Where prompts go:** prompts are sent only to the selected endpoint. `web_search` is removed unless the endpoint is OpenAI's own API. `web_fetch` can still read public pages; use `--web off` to remove it.
+- **Your OpenAI key** is never sent to a configured endpoint unless that endpoint names `OPENAI_API_KEY`.
+- **The config file is yours only.** It is never read from a project, and a project's `.env` cannot choose an endpoint or set a proxy.
+- **Ollama** defaults to a 4k context on machines with under 24 GiB of VRAM, which is too small for an agent. Its documentation recommends at least 64000: `OLLAMA_CONTEXT_LENGTH=64000 ollama serve`.
+- **vLLM** needs `--enable-auto-tool-choice` and the `--tool-call-parser` for your model, or it cannot call tools.
+- **Bedrock's** runtime endpoint and Vertex may have no model list, so type names with `/model <name>`. Bedrock's Converse and SigV4 signing are not supported; use a Bedrock API key.
+
+---
+
+## Web Access
+
+The agent can read current documentation with two tools:
+
+- `web_fetch` downloads one public HTTPS page and returns it as Markdown, in chunks for long pages. It does not run JavaScript.
+- `web_search` asks OpenAI's hosted search in a separate request that contains only the query. OpenAI bills these searches, and their tokens are shown in the tool result, not in the session total. The tool is available only when using OpenAI's own API.
+
+Common documentation sites (docs.rs, MDN, GitHub, docs.python.org, and others) need no approval. Other domains ask first.
+
+`bash` commands run without network access. The agent has to request it for a command such as `cargo add`, and you approve the request. In `serve`, those requests are refused unless you pass `--bash-network ask` or `allow`. macOS Seatbelt enforces this. On other systems only recognizable network commands are gated, so use container or firewall rules there.
+
+| Flag | Environment variable | Effect |
+| :--- | :--- | :--- |
+| `--web on\|off` | `HARNESS_WEB` | Enable or remove both web tools |
+| `--web-allow DOMAIN` | `HARNESS_WEB_ALLOW` | Fetch from more domains without asking |
+| `--web-block DOMAIN` | `HARNESS_WEB_BLOCK` | Never fetch or list these domains |
+| `--web-unlisted allow\|ask\|deny` | `HARNESS_WEB_UNLISTED` | Handling of domains on no list (default `ask`) |
+| `--web-private-host HOST[:PORT]` | `HARNESS_WEB_PRIVATE_HOSTS` | Allow an internal host at a private address |
+| `--bash-network allow\|ask\|deny` | `HARNESS_BASH_NETWORK` | Network access for `bash` commands that request it |
+| `--search-model MODEL` | `HARNESS_SEARCH_MODEL` | Model that runs searches (default: `--model`) |
+
+Lists are comma-separated, and domains include their subdomains. Set these in your shell or `~/.config/harness/.env`: except for `HARNESS_SEARCH_MODEL`, they are ignored in a project's `.env`, so a cloned repository cannot loosen them. `--yes` also approves network requests.
+
+---
+
+## Headless HTTP + SSE Daemon (`4harness serve`)
 
 Start the daemon:
 
 ```bash
-harness serve --bind 127.0.0.1:4800
+4harness serve --bind 127.0.0.1:4800
 ```
 
 Create a session and stream live SSE events from any client or `curl`:
@@ -109,10 +188,11 @@ harness/
 │   ├── harness-policy/     # Aho-Corasick + Regex DLP redactor & governance PolicyEngine
 │   ├── harness-sandbox/    # macOS Seatbelt sandbox & secret-scrubbed process isolation
 │   ├── harness-tools/      # 6 native Rust tools (embedded ripgrep, fuzzy patcher, bash)
+│   ├── harness-web/        # `web_fetch` & `web_search` with SSRF protection
 │   ├── harness-storage/    # SQLite WAL append-only event store & history projector
 │   ├── harness-core/       # Parallel async turn engine & stateless HITL pause/resume
 │   ├── harness-server/     # Axum HTTP/SSE control plane & outbound remote worker queue
-│   └── harness-cli/        # Single-binary CLI, interactive REPL, and `harness serve`
+│   └── harness-cli/        # Single-binary CLI, terminal UI, and `4harness serve`
 └── docs/
     ├── ARCHITECTURE.md     # Full Laptop + Customer VPC system design
     └── ROADMAP.md          # Phased roadmap (MCP host, Postgres/NATS, Cedar, K8s gVisor)

@@ -16,6 +16,7 @@ use grep_regex::RegexMatcherBuilder;
 use grep_searcher::sinks::UTF8;
 use grep_searcher::SearcherBuilder;
 use harness_policy::resolve_normalized_path;
+use harness_policy::NetworkAccess;
 use harness_proto::{ToolCall, ToolDefinition, ToolSource};
 use harness_sandbox::{CommandSpec, SandboxDriver};
 use ignore::overrides::OverrideBuilder;
@@ -29,7 +30,9 @@ pub struct ToolExecutionContext {
     pub workspace_root: PathBuf,
     pub sandbox: Arc<dyn SandboxDriver>,
     pub command_timeout: Duration,
-    pub allow_network: bool,
+    /// Network access for `bash` commands. Under `Ask`, only commands that requested it (and
+    /// were therefore approved before reaching the tool) run with the network enabled.
+    pub bash_network: NetworkAccess,
 }
 
 #[derive(Debug, Clone)]
@@ -696,6 +699,8 @@ struct BashArgs {
     cwd: Option<String>,
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    network: bool,
 }
 
 #[async_trait]
@@ -703,13 +708,14 @@ impl ToolHandler for BashTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "bash".into(),
-            description: "Execute a shell command inside the workspace OS sandbox with automatic secret environment stripping.".into(),
+            description: "Execute a shell command inside the workspace OS sandbox with automatic secret environment stripping. Commands run without network access, including localhost, unless `network` is true, which may need approval.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command string to execute." },
                     "cwd": { "type": "string", "description": "Optional working directory relative to workspace root." },
-                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (max 300)." }
+                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (max 300)." },
+                    "network": { "type": "boolean", "description": "Set to true only if the command must use the network, such as installing dependencies or tests that open sockets. To read web pages, use web_fetch when available." }
                 },
                 "required": ["command"],
                 "additionalProperties": false
@@ -747,7 +753,11 @@ impl ToolHandler for BashTool {
                 cwd,
                 workspace_root: ctx.workspace_root.clone(),
                 timeout,
-                allow_network: ctx.allow_network,
+                allow_network: match ctx.bash_network {
+                    NetworkAccess::Allow => true,
+                    NetworkAccess::Ask => args.network,
+                    NetworkAccess::Deny => false,
+                },
             })
             .await;
 
@@ -812,7 +822,7 @@ mod tests {
             workspace_root: root.to_path_buf(),
             sandbox: select_sandbox(SandboxMode::Scoped),
             command_timeout: Duration::from_secs(10),
-            allow_network: false,
+            bash_network: NetworkAccess::Deny,
         }
     }
 
@@ -836,6 +846,7 @@ mod tests {
                     })
                     .to_string(),
                     item_id: None,
+                    extra: None,
                 },
                 &ctx,
             )
@@ -858,6 +869,7 @@ mod tests {
                     })
                     .to_string(),
                     item_id: None,
+                    extra: None,
                 },
                 &ctx,
             )
@@ -885,6 +897,7 @@ mod tests {
                     })
                     .to_string(),
                     item_id: None,
+                    extra: None,
                 },
                 &ctx,
             )
@@ -902,11 +915,64 @@ mod tests {
                     name: "read_file".into(),
                     arguments: json!({ "path": "src/hello.rs" }).to_string(),
                     item_id: None,
+                    extra: None,
                 },
                 &ctx,
             )
             .await;
         assert!(!read_res.is_error);
         assert!(read_res.output.contains("hello enterprise harness"));
+    }
+
+    /// Reports whether each command was started with network access.
+    struct RecordingSandbox;
+
+    #[async_trait]
+    impl SandboxDriver for RecordingSandbox {
+        fn driver_name(&self) -> &str {
+            "recording"
+        }
+
+        async fn execute(
+            &self,
+            spec: CommandSpec,
+        ) -> Result<harness_sandbox::CommandOutput, harness_sandbox::SandboxError> {
+            Ok(harness_sandbox::CommandOutput {
+                exit_code: 0,
+                stdout: format!("network={}", spec.allow_network),
+                stderr: String::new(),
+                duration_ms: 0,
+                sandbox_driver: "recording".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_gets_network_only_when_requested_and_permitted() {
+        let dir = tempfile::tempdir().unwrap();
+        for (bash_network, requested, expected) in [
+            (NetworkAccess::Ask, false, false),
+            (NetworkAccess::Ask, true, true),
+            (NetworkAccess::Deny, true, false),
+            (NetworkAccess::Allow, false, true),
+        ] {
+            let ctx = ToolExecutionContext {
+                sandbox: Arc::new(RecordingSandbox),
+                bash_network,
+                ..test_ctx(dir.path())
+            };
+            let call = ToolCall {
+                id: "c".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "x", "network": requested }).to_string(),
+                item_id: None,
+                extra: None,
+            };
+            let out = BashTool.execute(&call, &ctx).await.output;
+            assert!(
+                out.contains(&format!("network={expected}")),
+                "{bash_network:?} {out}"
+            );
+        }
     }
 }

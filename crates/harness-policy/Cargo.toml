@@ -3,11 +3,13 @@ name = "harness-policy"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Linear-time Aho-Corasick + Regex DLP secret redaction and pre-execution governance policy engine for Harness."
+description = "Linear-time Aho-Corasick + Regex DLP secret redaction and pre-execution governance policy engine for 4Harness."
 
 [dependencies]
 harness-proto.workspace = true
 aho-corasick.workspace = true
+percent-encoding.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+url.workspace = true

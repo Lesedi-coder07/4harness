@@ -11,7 +11,7 @@
 *.crt
 credentials.json
 
-# Local Harness Runtime State
+# Local 4Harness Runtime State
 .harness/
 *.db
 *.db-shm

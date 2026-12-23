@@ -3,7 +3,7 @@ name = "harness-storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Append-only hash-chained SQLite WAL event store and deterministic conversation history projector for Harness."
+description = "Append-only hash-chained SQLite WAL event store and deterministic conversation history projector for 4Harness."
 
 [dependencies]
 harness-proto.workspace = true

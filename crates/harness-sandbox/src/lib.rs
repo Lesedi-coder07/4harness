@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -51,7 +51,21 @@ pub struct CommandOutput {
 #[async_trait]
 pub trait SandboxDriver: Send + Sync {
     fn driver_name(&self) -> &str;
+
+    /// Whether `allow_network: false` is enforced by the OS, not merely requested.
+    fn enforces_network_isolation(&self) -> bool {
+        false
+    }
+
     async fn execute(&self, spec: CommandSpec) -> Result<CommandOutput, SandboxError>;
+}
+
+static CONFIGURED_SECRETS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Withholds `key` from tool subprocesses even if its name does not look like a secret's.
+pub fn mark_sensitive_env_var(key: &str) {
+    let mut configured = CONFIGURED_SECRETS.write().expect("secrets lock poisoned");
+    configured.push(key.to_ascii_uppercase());
 }
 
 /// Determines whether an environment variable name holds sensitive credentials
@@ -66,6 +80,7 @@ pub fn is_sensitive_env_var(key: &str) -> bool {
         "AZURE_OPENAI_API_KEY",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
         "GITHUB_TOKEN",
         "GH_TOKEN",
         "GITLAB_TOKEN",
@@ -75,7 +90,12 @@ pub fn is_sensitive_env_var(key: &str) -> bool {
         "REDIS_URL",
         "VAULT_TOKEN",
     ];
-    if EXACT_DENY.contains(&upper.as_str()) {
+    if EXACT_DENY.contains(&upper.as_str())
+        || CONFIGURED_SECRETS
+            .read()
+            .expect("secrets lock poisoned")
+            .contains(&upper)
+    {
         return true;
     }
 
@@ -129,7 +149,12 @@ impl SeatbeltSandbox {
         let mut profile = String::from("(version 1)\n(allow default)\n");
 
         if !allow_network {
-            profile.push_str("(deny network*)\n");
+            // Also deny asking other, unsandboxed processes to do it: opening a URL in the
+            // browser, scripting an app, or submitting a launchd job.
+            profile.push_str(
+                "(deny network*)\n(deny lsopen)\n(deny appleevent-send)\n\
+                 (deny process-exec (literal \"/bin/launchctl\"))\n",
+            );
         }
 
         // Deny writes globally, then allowlist workspace + ephemeral system temp dirs.
@@ -156,6 +181,9 @@ impl SeatbeltSandbox {
                 "(deny file-read*\n  \
                    (subpath \"{home_clean}/.ssh\")\n  \
                    (subpath \"{home_clean}/.aws\")\n  \
+                   (subpath \"{home_clean}/.azure\")\n  \
+                   (subpath \"{home_clean}/.config/gcloud\")\n  \
+                   (subpath \"{home_clean}/.config/harness\")\n  \
                    (subpath \"{home_clean}/.gnupg\"))\n"
             ));
         }
@@ -176,6 +204,10 @@ fn escape_sbpl_path(path: &Path) -> String {
 impl SandboxDriver for SeatbeltSandbox {
     fn driver_name(&self) -> &str {
         "macos-seatbelt"
+    }
+
+    fn enforces_network_isolation(&self) -> bool {
+        true
     }
 
     async fn execute(&self, spec: CommandSpec) -> Result<CommandOutput, SandboxError> {
@@ -300,5 +332,26 @@ mod tests {
         assert!(!out.stdout.contains("HARNESS_TEST_DUMMY_API_KEY"));
         assert!(!out.stdout.contains("sk-dummy-secret-value"));
         assert!(out.stdout.contains("HARNESS_SANDBOX=1"));
+    }
+
+    #[tokio::test]
+    async fn seatbelt_cuts_all_network_access_unless_allowed() {
+        if !SeatbeltSandbox::is_supported() {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let connect = |allow_network| {
+            SeatbeltSandbox.execute(CommandSpec {
+                command: format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}"),
+                cwd: dir.path().to_path_buf(),
+                workspace_root: dir.path().to_path_buf(),
+                timeout: Duration::from_secs(5),
+                allow_network,
+            })
+        };
+        assert_ne!(connect(false).await.unwrap().exit_code, 0);
+        assert_eq!(connect(true).await.unwrap().exit_code, 0);
     }
 }

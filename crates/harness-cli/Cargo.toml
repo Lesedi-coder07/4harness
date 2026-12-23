@@ -3,10 +3,10 @@ name = "harness-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Single-binary developer CLI, interactive REPL, and HTTP/SSE daemon runner for Harness."
+description = "Single-binary developer CLI, interactive REPL, and HTTP/SSE daemon runner for 4Harness."
 
 [[bin]]
-name = "harness"
+name = "4harness"
 path = "src/main.rs"
 
 [dependencies]
@@ -18,11 +18,18 @@ harness-sandbox.workspace = true
 harness-server.workspace = true
 harness-storage.workspace = true
 harness-tools.workspace = true
+harness-web.workspace = true
 anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
+crossterm.workspace = true
 dotenvy.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+unicode-width.workspace = true
+url.workspace = true
