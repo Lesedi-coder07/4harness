@@ -1585,8 +1585,19 @@ impl ComposedHttpProvider {
         *self.dialect.write().await = dialect_kind.dialect();
     }
 
-    /// Model IDs from `GET /models` that can drive an agent turn, newest first.
+    /// Models to offer in a picker. OpenAI's public API is narrowed to its mainline models;
+    /// other endpoints list everything they serve.
     pub async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        let models = self.list_all_models().await?;
+        Ok(if is_official_openai_base_url(Some(&self.base_url)) {
+            mainline_openai_models(models)
+        } else {
+            models
+        })
+    }
+
+    /// Model IDs from `GET /models` that can drive an agent turn, newest first.
+    pub async fn list_all_models(&self) -> Result<Vec<String>, ProviderError> {
         let mut url = format!("{}/models", self.base_url.trim_end_matches('/'));
         if let Some(version) = &self.api_version {
             url = format!("{url}?api-version={version}");
@@ -1865,6 +1876,37 @@ fn parse_model_list(body: &str) -> Result<Vec<String>, ProviderError> {
         .collect())
 }
 
+/// The newest model of each current OpenAI tier, most capable first. Snapshots, older
+/// generations and specialised variants can still be selected by name. Returns the list
+/// unchanged if no name matches, so a new naming scheme cannot empty the picker.
+fn mainline_openai_models(models: Vec<String>) -> Vec<String> {
+    const TIERS: &[&str] = &["astra", "sol", "terra", "luna"];
+
+    let version = |id: &str, tier: &str| -> Option<(u32, u32)> {
+        let version = id
+            .strip_prefix("gpt-")?
+            .strip_suffix(tier)?
+            .strip_suffix('-')?;
+        let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    };
+    let mainline: Vec<String> = TIERS
+        .iter()
+        .filter_map(|tier| {
+            models
+                .iter()
+                .filter_map(|id| Some((version(id, tier)?, id)))
+                .max()
+                .map(|(_, id)| id.clone())
+        })
+        .collect();
+    if mainline.is_empty() {
+        models
+    } else {
+        mainline
+    }
+}
+
 fn extract_api_error_message(raw_body: &str) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(raw_body) {
         // OpenAI, Google, Ollama, AWS, and FastAPI (vLLM) shapes.
@@ -1962,6 +2004,39 @@ mod tests {
         assert_eq!(
             super::parse_model_list(body).unwrap(),
             vec!["gpt-6.2-sol", "gpt-4.1"]
+        );
+    }
+
+    #[test]
+    fn openai_picker_keeps_the_newest_model_of_each_tier() {
+        let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let listed = ids(&[
+            "gpt-6-luna",
+            "gpt-6.2-cyber",
+            "gpt-6.3-astra",
+            "gpt-6-astra",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-5.6-terra",
+            "gpt-5.5-pro",
+            "gpt-4o-mini",
+            "chat-latest",
+        ]);
+        assert_eq!(
+            super::mainline_openai_models(listed),
+            ids(&[
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6-luna"
+            ])
+        );
+
+        let unrecognised = ids(&["o9", "gpt-7"]);
+        assert_eq!(
+            super::mainline_openai_models(unrecognised.clone()),
+            unrecognised
         );
     }
 

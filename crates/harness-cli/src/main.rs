@@ -1029,7 +1029,7 @@ async fn run_doctor(
 /// Asks the server for its models, which is free and needs the same access as a prompt.
 async fn check_connection(endpoint: &Endpoint) -> (String, String) {
     let models = match endpoint.provider() {
-        Ok(provider) => provider.list_models().await,
+        Ok(provider) => provider.list_all_models().await,
         Err(err) => return (format!("{RED}✗"), format!("{err:#}")),
     };
     match models {
