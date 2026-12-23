@@ -154,6 +154,18 @@ mark{background:var(--ink);color:var(--bg);padding:.42em .7em;overflow-wrap:anyw
 .nums dd small{font-size:.4em;letter-spacing:-.03em;margin-left:.12em}
 @media(max-width:760px){.nums{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
+/* T3 Code setup */
+.setup{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 clamp(24px,4vw,60px)}
+.setup>li{border-top:1px solid var(--line);padding:24px 0}
+.setup h3{margin:0 0 10px;font-size:clamp(21px,2vw,28px);font-weight:600;letter-spacing:-.03em}
+.setup p,.setup dl{max-width:58ch}
+.setup p+p,.setup dl,.setup pre{margin-top:12px}
+.setup code{font-size:.9em;overflow-wrap:anywhere}
+.setup dl>div{display:grid;grid-template-columns:7em minmax(0,1fr);gap:8px;padding:8px 0;border-top:1px solid var(--line)}
+.setup dt{font-weight:500}
+.setup pre{padding:12px 16px;border:1px solid var(--line);overflow-x:auto}
+@media(max-width:760px){.setup{grid-template-columns:minmax(0,1fr)}}
+
 /* Download */
 .get{position:relative;overflow:hidden;padding-bottom:0}
 .get .big{position:absolute;right:-5vw;top:-3vw;width:min(50vw,860px);fill:var(--lime)}
@@ -181,7 +193,7 @@ footer a{text-decoration:none;padding:8px 0}footer a:hover{color:#fff}footer spa
 <div class="hero" id="top">
   <header>
     <a class="logo" href="#top"><svg viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" fill="#d7ff5f"/><use href="#four" x="6" y="5" width="16" height="18" fill="#000"/></svg>4Harness</a>
-    <nav aria-label="Main"><a href="#why">Why</a><a href="#audit">Audit</a><a href="#any-model">Models</a><a href="#deploy">Deploy</a><a href="https://github.com/Lesedi-coder07/4harness">GitHub</a></nav>
+    <nav aria-label="Main"><a href="#why">Why</a><a href="#audit">Audit</a><a href="#any-model">Models</a><a href="#deploy">Deploy</a><a href="#t3-code">T3 Code</a><a href="https://github.com/Lesedi-coder07/4harness">GitHub</a></nav>
     <a class="btn quiet" href="#download">Download</a>
   </header>
   <svg class="still" viewBox="0 0 90 100" aria-hidden="true"><use href="#four"/></svg>
@@ -266,6 +278,38 @@ footer a{text-decoration:none;padding:8px 0}footer a:hover{color:#fff}footer spa
   </dl>
 </div></section>
 
+<section class="band" id="t3-code" aria-labelledby="t3-code-title"><div class="in">
+  <div class="head"><h2 id="t3-code-title">Use 4Harness in T3 Code.</h2><p class="lede">Add 4Harness as a local provider via the Agent Client Protocol (ACP). T3 Code starts it for you.</p></div>
+  <ol class="setup" role="list">
+    <li>
+      <h3>1. Install 4Harness</h3>
+      <p>Use the <a href="#download">installer below</a>. If there’s no release for your machine yet, run <code>./install.sh --from-source</code> from a checkout of the <a href="https://github.com/Lesedi-coder07/4harness">4Harness repo</a> (requires Rust).</p>
+      <p>Run <code>~/.local/bin/4harness --help</code> and check that <code>acp</code> is listed under Commands. If you installed to a different location, use that path instead.</p>
+    </li>
+    <li>
+      <h3>2. Configure your model</h3>
+      <p>For the default OpenAI endpoint, put your key in <code>~/.config/harness/.env</code>. Replace the placeholder with your key and write <code>OPENAI_API_KEY=</code> only once.</p>
+      <pre><code>OPENAI_API_KEY=your_api_key_here</code></pre>
+      <p>Using a different model provider? See the <a href="https://github.com/Lesedi-coder07/4harness#private-cloud-and-self-hosted-models">endpoint configuration guide</a>.</p>
+    </li>
+    <li>
+      <h3>3. Add the local provider</h3>
+      <p>In T3 Code, open <strong>Settings → Providers → Add provider → Show more → Local ACP command</strong>.</p>
+      <dl>
+        <div><dt>Display name</dt><dd><code>4Harness</code></dd></div>
+        <div><dt>Executable</dt><dd>The absolute path to the binary, e.g. <code>/Users/yourname/.local/bin/4harness</code>. Don’t use <code>~</code>.</dd></div>
+        <div><dt>Arguments</dt><dd>Add <code>acp</code> in its own row. Put any extra flags and their values on separate rows.</dd></div>
+      </dl>
+    </li>
+    <li>
+      <h3>4. Start a thread</h3>
+      <p>Save the provider, open a new thread, and choose a model under <strong>4Harness</strong> in the model picker. Send <code>Say hi</code> to check the connection.</p>
+      <p>Seeing an HTTP 401? Check your API key in the <code>.env</code> file and refresh the provider. A generic ACP icon is expected for local providers.</p>
+      <p><a href="https://t3.codes/docs/providers-acp">Read T3 Code’s ACP docs</a>.</p>
+    </li>
+  </ol>
+</div></section>
+
 <section class="band dark get" id="download">
   <svg class="big" viewBox="0 0 90 100" aria-hidden="true"><use href="#four"/></svg>
   <div class="in">
@@ -273,7 +317,7 @@ footer a{text-decoration:none;padding:8px 0}footer a:hover{color:#fff}footer spa
     <a class="btn" href="https://github.com/Lesedi-coder07/4harness/releases/latest"><svg aria-hidden="true"><use href="#down"/></svg>See all downloads</a>
     <p class="small">For macOS and Linux. Open source under Apache 2.0, so your security team can read every line.</p>
     <div class="sh"><pre tabindex="0" aria-label="Install command"><code id="install">curl -fsSL https://github.com/Lesedi-coder07/4harness/releases/latest/download/install.sh | sh</code></pre><button id="copy">Copy</button></div>
-    <footer><span>Built by the team at <a href="https://www.sultatech.com/">Sulta Tech</a></span><a href="https://github.com/Lesedi-coder07/4harness">GitHub</a><a href="https://github.com/Lesedi-coder07/4harness/blob/e0d296b/docs/ARCHITECTURE.md">Architecture</a><a href="https://github.com/Lesedi-coder07/4harness/blob/e0d296b/SECURITY.md">Security</a><a href="https://github.com/Lesedi-coder07/4harness/blob/e0d296b/LICENSE">License</a></footer>
+    <footer><span>Built by the team at <a href="https://www.sultatech.com/">Sulta Tech</a></span><a href="#t3-code">T3 Code setup</a><a href="https://github.com/Lesedi-coder07/4harness">GitHub</a><a href="https://github.com/Lesedi-coder07/4harness/blob/e0d296b/docs/ARCHITECTURE.md">Architecture</a><a href="https://github.com/Lesedi-coder07/4harness/blob/e0d296b/SECURITY.md">Security</a><a href="https://github.com/Lesedi-coder07/4harness/blob/e0d296b/LICENSE">License</a></footer>
   </div>
 </section>
 </main>
