@@ -122,6 +122,7 @@ pub enum Credentials {
 }
 
 /// A resolved model server.
+#[derive(Clone)]
 pub struct Endpoint {
     pub name: String,
     pub base_url: String,

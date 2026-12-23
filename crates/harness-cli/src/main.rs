@@ -1,5 +1,6 @@
 //! `4harness` — Single-binary Enterprise Agent CLI, interactive TUI, and HTTP+SSE daemon.
 
+mod acp;
 mod endpoint;
 mod state;
 mod tui;
@@ -142,6 +143,11 @@ enum Commands {
         bind: SocketAddr,
     },
 
+    /// Run as an Agent Client Protocol (ACP) agent on stdin/stdout, for T3 Code, Zed, and others.
+    ///
+    /// The client starts this command and chooses the working directory of each session.
+    Acp,
+
     /// Inspect or cryptographically verify tamper-evident session event logs.
     Sessions {
         #[command(subcommand)]
@@ -189,13 +195,23 @@ async fn main() -> Result<()> {
         };
     // Log lines would corrupt the TUI's repainted region, so it runs without a subscriber.
     if !use_tui {
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-            )
-            .with_target(false)
-            .init();
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+        let logs = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false);
+        if matches!(cli.command, Some(Commands::Acp)) {
+            // The protocol owns stdout.
+            logs.with_writer(io::stderr).with_ansi(false).init();
+        } else {
+            logs.init();
+        }
+    }
+
+    // Each ACP session names its own workspace, which decides the database too.
+    if matches!(cli.command, Some(Commands::Acp)) {
+        let endpoint = endpoint()?;
+        return run_acp(cli, endpoint).await;
     }
 
     let workspace = resolve_workspace(cli.workspace.as_deref())?;
@@ -215,6 +231,7 @@ async fn main() -> Result<()> {
     }
 
     match (&cli.command, &cli.prompt) {
+        (Some(Commands::Acp), _) => unreachable!("handled before the workspace is resolved"),
         (Some(Commands::Tools { json }), _) => {
             let reg = cli.web.build_tools(&cli.web.policy()?, &endpoint()?)?;
             let defs = reg.definitions();
@@ -419,6 +436,31 @@ fn assemble_engine(
         sandbox,
         engine_config,
     )))
+}
+
+async fn run_acp(cli: Cli, endpoint: Endpoint) -> Result<()> {
+    let auto_approve = cli.yes;
+    let session_endpoint = endpoint.clone();
+    let open = move |cwd: &Path| -> Result<acp::Backend> {
+        let db_path = match &cli.db {
+            Some(path) => path.clone(),
+            None => state::default_db_path(global_config_dir().as_deref(), cwd)?,
+        };
+        let provider = Arc::new(session_endpoint.provider()?);
+        let engine = assemble_engine(&cli, &session_endpoint, &db_path, provider.clone())?;
+        Ok(acp::Backend {
+            engine,
+            provider: Some(provider),
+        })
+    };
+    let options = acp::AcpOptions {
+        endpoint,
+        open: Box::new(open),
+        auto_approve,
+    };
+    let input = tokio::io::BufReader::new(tokio::io::stdin());
+    acp::serve(options, input, tokio::io::stdout()).await?;
+    Ok(())
 }
 
 /// Launch the terminal UI. It starts without an API key; `/key` can supply one.
