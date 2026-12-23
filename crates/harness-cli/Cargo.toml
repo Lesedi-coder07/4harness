@@ -18,6 +18,7 @@ harness-sandbox.workspace = true
 harness-server.workspace = true
 harness-storage.workspace = true
 harness-tools.workspace = true
+harness-web.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

@@ -659,6 +659,7 @@ dependencies = [
  "harness-server",
  "harness-storage",
  "harness-tools",
+ "harness-web",
  "serde",
  "serde_json",
  "tokio",
@@ -2138,6 +2139,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]

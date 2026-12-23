@@ -85,9 +85,9 @@ impl HostPattern {
         }
         // `Url` normalizes case, IDNs, and odd IP spellings the same way it will for requests.
         let url = Url::parse(&format!("http://{raw}/")).map_err(|_| invalid())?;
-        let has_port = raw
-            .rsplit_once(':')
-            .is_some_and(|(head, port)| !head.contains(':') || head.ends_with(']') && !port.is_empty());
+        let has_port = raw.rsplit_once(':').is_some_and(|(head, port)| {
+            !head.contains(':') || head.ends_with(']') && !port.is_empty()
+        });
         Ok(Self {
             host: strip_root_dot(url.host().ok_or_else(invalid)?.to_owned()),
             port: has_port.then(|| url.port_or_known_default()).flatten(),
@@ -294,7 +294,10 @@ mod tests {
         let p = WebPolicy::default();
         assert_eq!(check(&p, "https://docs.rs/tokio"), PolicyDecision::Allow);
         assert_eq!(check(&p, "https://DOCS.RS./tokio"), PolicyDecision::Allow);
-        assert_eq!(check(&p, "https://gist.github.com/x"), PolicyDecision::Allow);
+        assert_eq!(
+            check(&p, "https://gist.github.com/x"),
+            PolicyDecision::Allow
+        );
         for url in [
             "https://example.com/",
             "https://evildocs.rs/",
@@ -361,17 +364,44 @@ mod tests {
     #[test]
     fn only_public_addresses_are_reachable_by_default() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        for public in ["1.1.1.1", "151.101.1.1", "2606:4700::1111", "64:ff9b::101:101"] {
+        for public in [
+            "1.1.1.1",
+            "151.101.1.1",
+            "2606:4700::1111",
+            "64:ff9b::101:101",
+        ] {
             assert!(ip_allowed(ip(public), false), "{public}");
         }
-        for internal in ["10.1.2.3", "127.0.0.1", "172.31.0.1", "192.168.1.1", "100.64.0.1",
-            "::1", "fd12::1", "::ffff:10.0.0.1", "64:ff9b::a00:1"] {
+        for internal in [
+            "10.1.2.3",
+            "127.0.0.1",
+            "172.31.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "::1",
+            "fd12::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+        ] {
             assert!(!ip_allowed(ip(internal), false), "{internal}");
             assert!(ip_allowed(ip(internal), true), "{internal}");
         }
-        for never in ["169.254.169.254", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe",
-            "fd00:ec2::254", "100.100.100.200", "168.63.129.16", "0.0.0.0", "::", "fe80::1",
-            "224.0.0.1", "255.255.255.255", "2002:a00:1::", "2001::1", "ff02::1"] {
+        for never in [
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "fd00:ec2::254",
+            "100.100.100.200",
+            "168.63.129.16",
+            "0.0.0.0",
+            "::",
+            "fe80::1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "2002:a00:1::",
+            "2001::1",
+            "ff02::1",
+        ] {
             assert!(!ip_allowed(ip(never), true), "{never}");
         }
     }

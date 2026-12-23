@@ -1,5 +1,6 @@
-//! Interactive terminal UI: streaming transcript, tool cards, approval dialog
-//! and a boxed multi-line prompt.
+//! Interactive terminal UI. Everything hangs off one vertical line: a gutter
+//! names who or what acted, the line runs through the turn, and a status strip
+//! above the prompt shows the current state.
 
 mod editor;
 mod picker;
@@ -47,11 +48,12 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/session", "Show session details"),
     ("/verify", "Verify the session's hash chain"),
     ("/events", "List persisted session events"),
-    ("/clear", "Clear the screen and start a new session"),
+    ("/new", "Clear the screen and start a new session"),
     ("/quit", "Exit"),
 ];
 
-const SPINNER: &[&str] = &["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
+/// Columns taken by the gutter label and the line beside it.
+const GUTTER: usize = 9;
 
 pub struct TuiOptions {
     pub engine: Arc<HarnessEngine>,
@@ -95,7 +97,9 @@ struct App {
     queued: VecDeque<String>,
     /// Pending approval and the highlighted choice.
     approval: Option<(ApprovalRequest, usize)>,
-    allowed_tools: HashSet<String>,
+    /// Session-wide grants, by tool and policy reason. Keying on the reason keeps an approval
+    /// for one website or one kind of command from covering every other.
+    allowed: HashSet<(String, String)>,
     calls: Vec<ToolCall>,
     partial: String,
     thinking: String,
@@ -158,7 +162,7 @@ pub async fn run(opts: TuiOptions) -> Result<()> {
         turn: None,
         queued: VecDeque::new(),
         approval: None,
-        allowed_tools: HashSet::new(),
+        allowed: HashSet::new(),
         calls: Vec::new(),
         partial: String::new(),
         thinking: String::new(),
@@ -246,87 +250,53 @@ impl App {
         Screen::size().0 - 1
     }
 
-    fn push(&mut self, spans: &[Span]) {
-        let rows = wrap(spans, self.width(), &[], &[]);
-        self.out.extend(rows);
+    /// Finished rows for `text` beside the line, labelled on the first row.
+    fn note(&mut self, label: &str, label_style: &'static str, text: &str, style: &'static str) {
+        let max = self.width();
+        let mut first = lead(label, label_style);
+        for line in sanitize(text).lines() {
+            self.out
+                .extend(wrap(&[span(line, style)], max, &first, &lead("", PLAIN)));
+            first = lead("", PLAIN);
+        }
     }
 
-    /// A `⎿`-indented result line under a command or tool call.
+    /// Unlabelled rows continuing the block above.
     fn detail(&mut self, text: &str, style: &'static str) {
-        let max = self.width();
-        for (i, line) in sanitize(text).lines().enumerate() {
-            let first = if i == 0 { "  ⎿  " } else { "     " };
-            self.out.extend(wrap(
-                &[span(line, style)],
-                max,
-                &[span(first, DIM)],
-                &[span("     ", PLAIN)],
-            ));
-        }
+        self.note("", PLAIN, text, style);
+    }
+
+    /// An empty stretch of line between two blocks of the same turn.
+    fn gap(&mut self) {
+        self.out.push(paint(&[span(GAP, DIM)]));
     }
 
     fn banner(&mut self) {
-        let inner = self.width().min(72).saturating_sub(4);
-        let effort = self.effort_label();
-        let mut lines = vec![
-            vec![
-                span("✻ ", ACCENT_BOLD),
-                span("Welcome to 4Harness ", BOLD),
-                span(concat!("v", env!("CARGO_PKG_VERSION")), DIM),
-            ],
-            vec![],
-            vec![span("/help for commands · esc interrupts a turn", DIM)],
-            vec![],
-            vec![
-                span("model:   ", DIM),
-                span(format!("{} ({effort})", self.model), PLAIN),
-            ],
-            vec![
-                span("sandbox: ", DIM),
-                span(self.opts.engine.sandbox_driver_name(), PLAIN),
-            ],
-            vec![
-                span("cwd:     ", DIM),
-                span(sanitize(&self.opts.workspace.display().to_string()), PLAIN),
-            ],
-        ];
+        self.out.push(String::new());
+        self.out.push(paint(&[
+            span("  ", PLAIN),
+            span(" 4H ", FILL),
+            span("   4Harness ", BOLD),
+            span(env!("CARGO_PKG_VERSION"), DIM),
+        ]));
+        self.gap();
+        let model = format!("{} · {}", self.model, self.effort_label());
+        self.note("model", DIM, &model, PLAIN);
+        let guard = self.opts.engine.sandbox_driver_name().to_string();
+        self.note("guard", DIM, &guard, PLAIN);
+        let root = self.opts.workspace.display().to_string();
+        self.note("root", DIM, &root, PLAIN);
         if !self.opts.auth.has_token() {
-            lines.push(vec![]);
-            lines.push(vec![span("No API key yet — run /key to set one", YELLOW)]);
+            self.note("key", YELLOW, "not set, add one with /key", YELLOW);
         }
-
-        let rule = "─".repeat(inner + 2);
-        self.out.push(paint(&[span(format!("╭{rule}╮"), ACCENT)]));
-        for line in lines {
-            let mut used = 0;
-            let mut row = vec![span("│ ", ACCENT)];
-            for (t, style) in line {
-                let t = truncate(&t, inner - used);
-                used += text::width(&t);
-                row.push((t, style));
-            }
-            row.push(span(" ".repeat(inner - used), PLAIN));
-            row.push(span(" │", ACCENT));
-            self.out.push(paint(&row));
-        }
-        self.out.push(paint(&[span(format!("╰{rule}╯"), ACCENT)]));
         if self.opts.auto_approve {
-            self.push(&[span("⚠ --yes: approval prompts are auto-accepted", YELLOW)]);
+            self.note("gate", YELLOW, "open: --yes approves every action", YELLOW);
         }
     }
 
     fn user_block(&mut self, prompt: &str) {
         self.out.push(String::new());
-        let max = self.width();
-        for (i, line) in sanitize(prompt).lines().enumerate() {
-            let first = if i == 0 { "> " } else { "  " };
-            self.out.extend(wrap(
-                &[span(line, DIM)],
-                max,
-                &[span(first, ACCENT_BOLD)],
-                &[span("  ", PLAIN)],
-            ));
-        }
+        self.note("you", BOLD, prompt, BOLD);
     }
 
     fn reply_line(&mut self, line: &str) {
@@ -334,16 +304,14 @@ impl App {
             return;
         }
         let first = if self.in_reply {
-            span("  ", PLAIN)
+            lead("", PLAIN)
         } else {
-            self.out.push(String::new());
-            span("⏺ ", ACCENT)
+            self.gap();
+            lead("4h", ACCENT_BOLD)
         };
         self.in_reply = true;
         let max = self.width();
-        let rows = self
-            .markdown
-            .line(line, max, &[first], &[span("  ", PLAIN)]);
+        let rows = self.markdown.line(line, max, &first, &lead("", PLAIN));
         self.out.extend(rows);
     }
 
@@ -363,18 +331,29 @@ impl App {
             .position(|c| c.id == result.tool_call_id)
             .map(|i| self.calls.remove(i));
         let args = call.as_ref().map(summarize_args).unwrap_or_default();
-        let dot = if result.is_error { RED } else { GREEN };
-        self.out.push(String::new());
         let max = self.width();
-        self.out.extend(wrap(
-            &[
-                span(sanitize(&result.name), BOLD),
-                span(format!("({})", truncate(&args, max * 2)), PLAIN),
-            ],
-            max,
-            &[span("⏺ ", dot)],
-            &[span("  ", PLAIN)],
-        ));
+        let (label, named) = tool_label(&result.name);
+        let mut title = Vec::new();
+        if !named {
+            title.push(span(format!("{} ", sanitize(&result.name)), BOLD));
+        }
+        title.push(span(truncate(&args, max * 2), PLAIN));
+        if let Some(diff) = &result.diff {
+            let count = |mark: char, header: &str| {
+                diff.lines()
+                    .filter(|l| l.starts_with(mark) && !l.starts_with(header))
+                    .count()
+            };
+            title.push(span(format!("  +{}", count('+', "+++")), GREEN));
+            title.push(span(format!(" -{}", count('-', "---")), RED));
+        }
+        if result.is_error {
+            title.push(span("  failed", RED));
+        }
+        let style = if result.is_error { RED } else { ACCENT };
+        self.gap();
+        self.out
+            .extend(wrap(&title, max, &lead(label, style), &lead("", PLAIN)));
 
         let output = sanitize(&result.output);
         let lines: Vec<&str> = output.lines().collect();
@@ -385,13 +364,15 @@ impl App {
             let mut body: Vec<String> = lines
                 .iter()
                 .take(shown)
-                .map(|l| truncate(l, max.saturating_sub(5)))
+                .map(|l| truncate(l, max.saturating_sub(GUTTER)))
                 .collect();
             if lines.len() > shown {
-                body.push(format!("… +{} lines", lines.len() - shown));
+                let more = lines.len() - shown;
+                let noun = if more == 1 { "line" } else { "lines" };
+                body.push(format!("{more} more {noun}"));
             }
             if body.is_empty() {
-                body.push("(no output)".into());
+                body.push("no output".into());
             }
             let style = if result.is_error { RED } else { DIM };
             self.detail(&body.join("\n"), style);
@@ -405,25 +386,25 @@ impl App {
     }
 
     fn diff(&mut self, diff: &str) {
-        let max = self.width().saturating_sub(5);
+        let max = self.width().saturating_sub(GUTTER);
         let lines: Vec<String> = sanitize(diff)
             .lines()
             .filter(|l| !l.starts_with("+++") && !l.starts_with("---"))
             .map(String::from)
             .collect();
-        for (i, line) in lines.iter().take(30).enumerate() {
+        for line in lines.iter().take(30) {
             let style = match line.chars().next() {
                 Some('+') => GREEN,
                 Some('-') => RED,
                 Some('@') => CODE,
                 _ => DIM,
             };
-            let lead = if i == 0 { "  ⎿  " } else { "     " };
-            self.out
-                .push(paint(&[span(lead, DIM), span(truncate(line, max), style)]));
+            let mut row = lead("", PLAIN).to_vec();
+            row.push(span(truncate(line, max), style));
+            self.out.push(paint(&row));
         }
         if lines.len() > 30 {
-            self.detail(&format!("… +{} diff lines", lines.len() - 30), DIM);
+            self.detail(&format!("{} more diff lines", lines.len() - 30), DIM);
         }
     }
 
@@ -457,10 +438,8 @@ impl App {
                 decision: PolicyDecision::Deny { reason },
                 ..
             } => {
-                self.push(&[span(
-                    sanitize(&format!("✗ Policy blocked {tool_name}: {reason}")),
-                    RED,
-                )]);
+                self.gap();
+                self.note("block", RED, &format!("{tool_name}: {reason}"), RED);
             }
             TurnStreamEvent::ToolExecutionCompleted { result } => self.tool_card(&result),
             TurnStreamEvent::UsageUpdated { usage } => self.tokens += usage.total_tokens,
@@ -517,7 +496,7 @@ impl App {
         self.thinking.clear();
         match outcome {
             Ok(Ok(TurnOutcome::PausedForApproval { approval, .. })) => {
-                if self.opts.auto_approve || self.allowed_tools.contains(&approval.tool_call.name) {
+                if self.opts.auto_approve || self.allowed.contains(&grant_key(&approval)) {
                     self.resolve(approval, true);
                 } else {
                     self.show_approval(&approval);
@@ -527,10 +506,10 @@ impl App {
             }
             Ok(Ok(TurnOutcome::Completed { usage, .. })) => self.usage_line(turn.started, &usage),
             Ok(Err(err)) => {
-                self.out.push(String::new());
-                self.push(&[span(sanitize(&format!("✗ {err}")), RED)]);
+                self.gap();
+                self.note("error", RED, &err.to_string(), RED);
             }
-            Err(err) => self.push(&[span(format!("✗ turn task failed: {err}"), RED)]),
+            Err(err) => self.note("error", RED, &format!("turn task failed: {err}"), RED),
         }
         self.calls.clear();
         if let Some(next) = self.queued.pop_front() {
@@ -538,27 +517,25 @@ impl App {
         }
     }
 
+    /// Ties off the turn's line with what it cost.
     fn usage_line(&mut self, started: Instant, usage: &TokenUsage) {
-        self.out.push(String::new());
-        self.push(&[span(
-            format!(
-                "✻ {}s · {} in ({} cached) · {} out",
-                started.elapsed().as_secs(),
-                usage.input_tokens,
-                usage.cached_input_tokens,
-                usage.output_tokens
-            ),
-            DIM,
-        )]);
+        self.gap();
+        let text = format!(
+            "{}s · {} in, {} cached · {} out",
+            started.elapsed().as_secs(),
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.output_tokens
+        );
+        let row = [span("       ┴ ", DIM), span(text, DIM)];
+        self.out.extend(wrap(&row, self.width(), &[], &[]));
     }
 
     /// Print the complete request to scrollback so nothing being approved is hidden.
     fn show_approval(&mut self, approval: &ApprovalRequest) {
-        self.out.push(String::new());
-        self.push(&[
-            span("⚠ Approval required: ", YELLOW),
-            span(sanitize(&approval.tool_call.name), BOLD),
-        ]);
+        self.gap();
+        let title = format!("{} needs your approval", approval.tool_call.name);
+        self.note("gate", YELLOW, &title, BOLD);
         self.detail(&approval.reason, YELLOW);
         let args = match approval.tool_call.parse_arguments() {
             Ok(serde_json::Value::Object(map)) => map
@@ -655,7 +632,7 @@ impl App {
         if let Some(ModelMenu::Loading(handle)) = self.model_menu.take() {
             handle.abort();
         }
-        self.detail(&format!("Kept model {}", self.model.clone()), DIM);
+        self.detail(&format!("still on {}", self.model), DIM);
     }
 
     fn models_loaded(&mut self, models: Result<Vec<String>, String>) {
@@ -709,7 +686,7 @@ impl App {
             Ok(()) => {
                 self.model = model.to_string();
                 self.sync_dialect().await;
-                self.detail(&sanitize(&format!("Model set to {model}")), PLAIN);
+                self.detail(&sanitize(&format!("now on {model}")), PLAIN);
             }
             Err(err) => self.detail(&err.to_string(), RED),
         }
@@ -720,11 +697,11 @@ impl App {
             return;
         };
         let picked = match code {
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Left | KeyCode::BackTab => {
                 *choice = (*choice + 2) % 3;
                 return;
             }
-            KeyCode::Down | KeyCode::Tab => {
+            KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
                 *choice = (*choice + 1) % 3;
                 return;
             }
@@ -738,14 +715,22 @@ impl App {
             return;
         };
         if picked == 1 {
-            self.allowed_tools.insert(approval.tool_call.name.clone());
+            self.allowed.insert(grant_key(&approval));
         }
+        // The options disappear, so leave the decision on record.
+        let (decision, style) = match picked {
+            0 => ("allowed once", GREEN),
+            1 => ("allowed for this reason, this session", GREEN),
+            _ => ("denied", RED),
+        };
+        self.detail(decision, style);
         self.resolve(approval, picked != 2);
     }
 
     fn interrupt(&mut self) {
         if let Some((approval, _)) = self.approval.take() {
-            // Ctrl+C at the dialog rejects the call.
+            // Ctrl+C at the gate rejects the call.
+            self.detail("denied", RED);
             self.resolve(approval, false);
             return;
         }
@@ -755,7 +740,8 @@ impl App {
             self.thinking.clear();
             self.calls.clear();
             self.queued.clear();
-            self.detail("Interrupted by user", RED);
+            self.gap();
+            self.note("stop", RED, "turn stopped", RED);
         }
     }
 
@@ -831,7 +817,7 @@ impl App {
                     .collect();
                 help.push(String::new());
                 help.push("enter send · alt+enter, ctrl+j or trailing \\ newline".into());
-                help.push("↑/↓ history · esc interrupt · ctrl+c twice to exit".into());
+                help.push("↑/↓ history · esc stop · ctrl+c twice to quit".into());
                 self.detail(&help.join("\n"), PLAIN);
             }
             "/model" if arg.is_empty() => self.open_model_menu(),
@@ -881,7 +867,7 @@ impl App {
                         ToolSource::Mcp { .. } => "mcp",
                     };
                     let line = format!("{:<14} [{badge}] {}", t.name, t.description);
-                    let line = truncate(&sanitize(&line), self.width().saturating_sub(5));
+                    let line = truncate(&sanitize(&line), self.width().saturating_sub(GUTTER));
                     self.detail(&line, PLAIN);
                 }
             }
@@ -896,8 +882,8 @@ impl App {
                 self.detail(&info, PLAIN);
             }
             "/verify" => match engine.store().verify_session_chain(&session).await {
-                Ok(count) => self.detail(&format!("✓ {count} hash-chained events intact"), GREEN),
-                Err(err) => self.detail(&format!("✗ Integrity error: {err}"), RED),
+                Ok(count) => self.detail(&format!("{count} hash-chained events intact"), GREEN),
+                Err(err) => self.detail(&format!("integrity error: {err}"), RED),
             },
             "/events" => match engine.store().load_events(&session).await {
                 Ok(events) => {
@@ -912,14 +898,14 @@ impl App {
                 }
                 Err(err) => self.detail(&err.to_string(), RED),
             },
-            "/clear" => {
+            "/new" | "/clear" => {
                 match engine
                     .create_session(&self.opts.workspace, Some(&self.model), None)
                     .await
                 {
                     Ok(id) => {
                         self.opts.session_id = id;
-                        self.allowed_tools.clear();
+                        self.allowed.clear();
                         self.tokens = 0;
                         self.out.clear();
                         self.screen.clear_all()?;
@@ -929,7 +915,7 @@ impl App {
                 }
             }
             other => {
-                let msg = format!("Unknown command {other} — try /help");
+                let msg = format!("no command {other}, see /help");
                 self.detail(&msg, RED);
             }
         }
@@ -983,191 +969,163 @@ impl App {
         };
 
         if !self.partial.is_empty() {
-            let lead = if self.in_reply { "  " } else { "⏺ " };
-            if !self.in_reply {
-                add(&mut live, &[]);
-            }
+            let first = if self.in_reply {
+                lead("", PLAIN)
+            } else {
+                add(&mut live, &[span(GAP, DIM)]);
+                lead("4h", ACCENT_BOLD)
+            };
             let partial = sanitize(&self.partial);
-            for row in wrap(
-                &[span(partial, PLAIN)],
-                max,
-                &[span(lead, ACCENT)],
-                &[span("  ", PLAIN)],
-            ) {
+            for row in wrap(&[span(partial, PLAIN)], max, &first, &lead("", PLAIN)) {
                 live.push((row, max));
             }
         }
 
         let cursor;
-        if let Some((approval, choice)) = &self.approval {
+        if let Some((_, choice)) = &self.approval {
             add(&mut live, &[]);
-            add(&mut live, &[span("Do you want to proceed?", BOLD)]);
-            let tool = sanitize(&approval.tool_call.name);
+            let hint = "arrows move · enter confirms";
+            add(
+                &mut live,
+                &strip(max, &[(" GATE ", FILL_WARN)], "waiting on you", hint),
+            );
             let options = [
-                "Yes".to_string(),
-                format!("Yes, and don't ask again for {tool} this session"),
-                "No (esc)".to_string(),
+                " y  allow once ".to_string(),
+                " a  allow for this reason, this session ".to_string(),
+                " n  deny ".to_string(),
             ];
-            let start = live.len();
-            for (i, option) in options.iter().enumerate() {
-                let (mark, style) = if i == *choice {
-                    ("❯ ", ACCENT_BOLD)
-                } else {
-                    ("  ", PLAIN)
-                };
-                add(
-                    &mut live,
-                    &[
-                        span(mark, style),
-                        span(format!("{}. {option}", i + 1), style),
-                    ],
-                );
+            let style = |i| if i == *choice { FILL_WARN } else { PLAIN };
+            let total: usize = options.iter().map(|o| text::width(o) + 1).sum();
+            if GUTTER + total <= max {
+                let mut row = prompt_lead("").to_vec();
+                for (i, option) in options.iter().enumerate() {
+                    row.push(span(option.as_str(), style(i)));
+                    row.push(span(" ", PLAIN));
+                }
+                let before: usize = options[..*choice].iter().map(|o| text::width(o) + 1).sum();
+                cursor = (live.len(), GUTTER + before + 1);
+                add(&mut live, &row);
+            } else {
+                cursor = (live.len() + choice, GUTTER + 1);
+                for (i, option) in options.iter().enumerate() {
+                    let [label, line] = prompt_lead("");
+                    add(&mut live, &[label, line, span(option.as_str(), style(i))]);
+                }
             }
-            cursor = (start + choice, 0);
         } else if let Some(menu) = &self.model_menu {
             add(&mut live, &[]);
+            let badge = [(" MODEL ", FILL)];
             match menu {
                 ModelMenu::Loading(_) => {
-                    add(
-                        &mut live,
-                        &[
-                            span(format!("{} ", SPINNER[self.frame % SPINNER.len()]), ACCENT),
-                            span("Loading models…", ACCENT),
-                            span(" (esc to cancel)", DIM),
-                        ],
-                    );
-                    cursor = (live.len() - 1, 0);
+                    let left = format!("{} fetching the list", slider(self.frame));
+                    cursor = (live.len(), 0);
+                    add(&mut live, &strip(max, &badge, &left, "esc cancels"));
                 }
                 ModelMenu::Open(picker) => {
-                    add(&mut live, &[span("Select a model", BOLD)]);
-                    let prompt = "  filter: ";
+                    let left = format!("{} available", picker.matches().len());
+                    let hint = "↑/↓ move · enter picks · esc keeps current";
+                    add(&mut live, &strip(max, &badge, &left, hint));
                     let filter = sanitize(&picker.filter);
-                    cursor = (live.len(), prompt.len() + text::width(&filter));
-                    add(&mut live, &[span(prompt, DIM), span(filter, PLAIN)]);
+                    cursor = (live.len(), GUTTER + text::width(&filter));
+                    let [label, line] = prompt_lead("find");
+                    let body = if filter.is_empty() {
+                        span("type to narrow", DIM)
+                    } else {
+                        span(filter, PLAIN)
+                    };
+                    add(&mut live, &[label, line, body]);
                     let (rows, selected) = picker.window();
                     if rows.is_empty() {
-                        add(
-                            &mut live,
-                            &[span("  no match · enter uses the typed name", DIM)],
-                        );
+                        let [label, line] = lead("", PLAIN);
+                        let body = span("no match, enter uses the name as typed", DIM);
+                        add(&mut live, &[label, line, body]);
                     }
                     for (i, model) in rows.iter().enumerate() {
-                        let (mark, style) = if i == selected {
-                            ("❯ ", ACCENT_BOLD)
-                        } else {
-                            ("  ", PLAIN)
-                        };
-                        let current = if *model == self.model { " ✔" } else { "" };
-                        add(
-                            &mut live,
-                            &[
-                                span(mark, style),
-                                span(sanitize(model), style),
-                                span(current, GREEN),
-                            ],
-                        );
+                        let style = if i == selected { FILL } else { PLAIN };
+                        let [label, line] =
+                            lead(if *model == self.model { "in use" } else { "" }, ACCENT);
+                        let body = span(format!(" {} ", sanitize(model)), style);
+                        add(&mut live, &[label, line, body]);
                     }
-                    let hint = format!(
-                        "  {} models · ↑/↓ move · enter select · esc cancel",
-                        picker.matches().len()
-                    );
-                    add(&mut live, &[span(hint, DIM)]);
                 }
             }
         } else {
-            if let Some(turn) = &self.turn {
-                add(&mut live, &[]);
-                let thought = sanitize(&self.thinking);
-                let last = thought.lines().rev().find(|l| !l.trim().is_empty());
-                let verb = if let Some(call) = self.calls.first() {
-                    format!("Running {}…", sanitize(&call.name))
-                } else if last.is_some() {
-                    "Thinking…".into()
-                } else {
-                    "Working…".into()
-                };
-                add(
-                    &mut live,
-                    &[
-                        span(format!("{} ", SPINNER[self.frame % SPINNER.len()]), ACCENT),
-                        span(verb, ACCENT),
-                        span(
-                            format!(
-                                " ({}s · esc to interrupt)",
-                                turn.started.elapsed().as_secs()
-                            ),
-                            DIM,
-                        ),
-                    ],
-                );
-                if let Some(last) = last {
-                    add(&mut live, &[span("  ", PLAIN), span(last, ITALIC)]);
+            let thought = sanitize(&self.thinking);
+            if self.turn.is_some() {
+                if let Some(last) = thought.lines().rev().find(|l| !l.trim().is_empty()) {
+                    add(&mut live, &[span(GAP, DIM)]);
+                    let [label, line] = lead("think", DIM);
+                    add(&mut live, &[label, line, span(last, ITALIC)]);
                 }
                 for queued in &self.queued {
                     let preview = sanitize(queued).replace('\n', " ");
-                    add(&mut live, &[span(format!("  queued: {preview}"), DIM)]);
+                    let [label, line] = lead("next", DIM);
+                    add(&mut live, &[label, line, span(preview, DIM)]);
                 }
             }
 
             add(&mut live, &[]);
-            let inner = max.saturating_sub(4);
-            let typed = self.editor.text();
-            let mask = typed.starts_with("/key ").then_some(5);
-            let (rows, (row, col)) = self.editor.layout(inner.saturating_sub(2), mask);
-            let first_shown = row.saturating_sub(7);
-            let rule = "─".repeat(inner + 2);
-            add(&mut live, &[span(format!("╭{rule}╮"), DIM)]);
-            let top = live.len();
-            for (i, line) in rows.iter().enumerate().skip(first_shown).take(8) {
-                let lead = if i == 0 { "> " } else { "  " };
-                let placeholder = typed.is_empty();
-                let body = if placeholder {
-                    truncate("Ask anything, or / for commands", inner.saturating_sub(2))
-                } else {
-                    line.clone()
+            let mut badges = Vec::new();
+            let (left, right);
+            if let Some(turn) = &self.turn {
+                badges.push((" BUSY ", FILL));
+                let doing = match self.calls.first() {
+                    Some(call) => sanitize(&call.name),
+                    None if !thought.trim().is_empty() => "reasoning".into(),
+                    None if self.in_reply || !self.partial.is_empty() => "writing".into(),
+                    None => "waiting on model".into(),
                 };
-                let pad = inner.saturating_sub(2 + text::width(&body));
-                add(
-                    &mut live,
-                    &[
-                        span("│ ", DIM),
-                        span(lead, ACCENT_BOLD),
-                        span(body, if placeholder { DIM } else { PLAIN }),
-                        span(" ".repeat(pad), PLAIN),
-                        span(" │", DIM),
-                    ],
-                );
-            }
-            add(&mut live, &[span(format!("╰{rule}╯"), DIM)]);
-            cursor = (top + row - first_shown, 4 + col);
-
-            let matches = self.menu_matches();
-            if matches.is_empty() {
+                let secs = turn.started.elapsed().as_secs();
+                left = format!("{} {secs}s {doing}", slider(self.frame));
+                right = "esc stops".to_string();
+            } else {
+                badges.push((" READY ", FILL));
                 let armed = self
                     .quit_armed
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-                let status = if armed {
-                    "  Press ctrl+c again to exit".to_string()
+                left = if armed {
+                    "ctrl+c again to quit".to_string()
                 } else {
-                    format!(
-                        "  {} · {} · {} tokens{}",
-                        self.model,
-                        self.effort_label(),
-                        self.tokens,
-                        if self.opts.auto_approve {
-                            " · auto-approve ON"
-                        } else {
-                            ""
-                        }
-                    )
+                    let root = self.opts.workspace.file_name().unwrap_or_default();
+                    sanitize(&root.to_string_lossy())
                 };
-                add(&mut live, &[span(status, DIM)]);
-            } else {
-                let selected = self.menu.min(matches.len() - 1);
-                for (i, (name, about)) in matches.iter().enumerate() {
-                    let style = if i == selected { ACCENT_BOLD } else { DIM };
-                    add(&mut live, &[span(format!("  {name:<10} {about}"), style)]);
-                }
+                right = format!(
+                    "{} · {} · {} tokens",
+                    sanitize(&self.model),
+                    self.effort_label(),
+                    self.tokens
+                );
+            }
+            if self.opts.auto_approve {
+                badges.push((" GATE OPEN ", FILL_WARN));
+            }
+            add(&mut live, &strip(max, &badges, &left, &right));
+
+            let typed = self.editor.text();
+            let mask = typed.starts_with("/key ").then_some(5);
+            let (rows, (row, col)) = self.editor.layout(max - GUTTER, mask);
+            let first_shown = row.saturating_sub(7);
+            cursor = (live.len() + row - first_shown, GUTTER + col);
+            for (i, line) in rows.iter().enumerate().skip(first_shown).take(8) {
+                let [label, bar] = prompt_lead(if i == 0 { "you" } else { "" });
+                let body = if typed.is_empty() {
+                    span("What needs doing? Type / for commands", DIM)
+                } else {
+                    span(line.as_str(), PLAIN)
+                };
+                add(&mut live, &[label, bar, body]);
+            }
+
+            let matches = self.menu_matches();
+            let selected = self.menu.min(matches.len().saturating_sub(1));
+            for (i, (name, about)) in matches.iter().enumerate() {
+                let style = if i == selected { FILL } else { PLAIN };
+                let [label, line] = lead("", PLAIN);
+                let name = span(format!(" {name:<9}"), style);
+                add(
+                    &mut live,
+                    &[label, line, name, span(format!("  {about}"), DIM)],
+                );
             }
         }
 
@@ -1177,13 +1135,104 @@ impl App {
     }
 }
 
+/// The line on its own, aligned with the one [`lead`] draws.
+const GAP: &str = "       │";
+
+/// Gutter label plus the line. Labels are ASCII and at most six columns.
+fn lead(label: &str, style: &'static str) -> [Span; 2] {
+    [span(format!("{label:>6}"), style), span(" │ ", DIM)]
+}
+
+/// Like [`lead`], with the heavy line that marks where input goes.
+fn prompt_lead(label: &str) -> [Span; 2] {
+    [span(format!("{label:>6}"), BOLD), span(" ┃ ", ACCENT)]
+}
+
+fn grant_key(approval: &ApprovalRequest) -> (String, String) {
+    (approval.tool_call.name.clone(), approval.reason.clone())
+}
+
+/// Gutter word for a tool, and whether it says enough to omit the tool's name.
+fn tool_label(name: &str) -> (&'static str, bool) {
+    match name {
+        "read_file" => ("read", true),
+        "write_file" => ("write", true),
+        "edit_file" => ("edit", true),
+        "list_dir" => ("list", true),
+        "grep_search" => ("grep", true),
+        "bash" => ("run", true),
+        "web_fetch" => ("fetch", true),
+        "web_search" => ("search", true),
+        _ => ("tool", false),
+    }
+}
+
+/// A bead travelling back and forth along a line.
+fn slider(frame: usize) -> String {
+    const CELLS: usize = 7;
+    let step = frame % (2 * CELLS - 2);
+    let at = step.min(2 * CELLS - 2 - step);
+    (0..CELLS)
+        .map(|i| if i == at { '●' } else { '─' })
+        .collect()
+}
+
+/// Full-width status strip: badges, then `left`, with `right` flush to the
+/// edge when there is room for it.
+fn strip(max: usize, badges: &[(&str, &'static str)], left: &str, right: &str) -> Vec<Span> {
+    let mut row: Vec<Span> = badges.iter().map(|(t, s)| span(*t, s)).collect();
+    let badges: usize = badges.iter().map(|(t, _)| text::width(t)).sum();
+    let left = truncate(&format!(" {left} "), max.saturating_sub(badges));
+    let used = badges + text::width(&left);
+    row.push(span(left, STRIP));
+    let right = format!("{right} ");
+    let room = max.saturating_sub(used);
+    let right = if text::width(&right) <= room {
+        right
+    } else {
+        String::new()
+    };
+    row.push(span(" ".repeat(room - text::width(&right)), STRIP));
+    row.push(span(right, STRIP_DIM));
+    row
+}
+
 /// The argument that best identifies a tool call, else the raw JSON.
 fn summarize_args(call: &ToolCall) -> String {
     let parsed = call.parse_arguments().ok();
     let main = parsed.as_ref().and_then(|v| {
-        ["command", "path", "pattern"]
+        ["command", "pattern", "url", "query", "path"]
             .iter()
             .find_map(|k| v.get(k).and_then(|x| x.as_str()))
     });
     sanitize(main.unwrap_or(&call.arguments)).replace('\n', " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_always_fills_the_row_exactly() {
+        let badges = [(" READY ", FILL), (" GATE OPEN ", FILL_WARN)];
+        for max in [10, 19, 30, 60, 120] {
+            let row = strip(max, &badges, "workspace", "model · effort · 0 tokens");
+            let total: usize = row[2..].iter().map(|(t, _)| text::width(t)).sum();
+            assert_eq!(18 + total, max.max(18));
+        }
+    }
+
+    #[test]
+    fn gutter_constants_agree() {
+        for [label, line] in [lead("in use", PLAIN), prompt_lead("you")] {
+            assert_eq!(text::width(&label.0) + text::width(&line.0), GUTTER);
+        }
+        assert_eq!(text::width(GAP) + 1, GUTTER);
+    }
+
+    #[test]
+    fn slider_bounces_with_one_bead() {
+        let beads: Vec<_> = (0..13).map(|f| slider(f).find('●').unwrap() / 3).collect();
+        assert_eq!(beads, [0, 1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1, 0]);
+    }
 }

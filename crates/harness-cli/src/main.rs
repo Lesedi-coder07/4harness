@@ -1,6 +1,7 @@
 //! `4harness` — Single-binary Enterprise Agent CLI, interactive TUI, and HTTP+SSE daemon.
 
 mod tui;
+mod web;
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
@@ -10,16 +11,15 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use harness_core::{EngineConfig, HarnessEngine, TurnOutcome};
-use harness_policy::{EnterprisePolicyEngine, PolicyConfig, SecretRedactor};
+use harness_policy::{EnterprisePolicyEngine, NetworkAccess, PolicyConfig, SecretRedactor};
 use harness_proto::{
     ApprovalRequest, PolicyDecision, ReasoningEffort, ToolSource, TurnStreamEvent,
 };
 use harness_providers::{
-    ComposedHttpProvider, DynamicBearerAuth, ModelProvider, OpenAiDialectKind,
+    AuthStrategy, ComposedHttpProvider, DynamicBearerAuth, ModelProvider, OpenAiDialectKind,
 };
 use harness_sandbox::{select_sandbox, SandboxMode, SeatbeltSandbox};
 use harness_storage::{EventStore, SqliteEventStore};
-use harness_tools::ToolRegistry;
 use tokio::sync::mpsc;
 
 const CYAN: &str = "\x1b[36m";
@@ -131,6 +131,9 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = CliSandbox::Auto, global = true)]
     sandbox: CliSandbox,
 
+    #[command(flatten)]
+    web: web::WebArgs,
+
     /// Automatically approve human-in-the-loop prompts (for non-interactive CI runs).
     #[arg(short = 'y', long, global = true)]
     yes: bool,
@@ -237,7 +240,10 @@ async fn main() -> Result<()> {
 
     match (&cli.command, &cli.prompt) {
         (Some(Commands::Tools { json }), _) => {
-            let reg = ToolRegistry::with_builtin_defaults();
+            let auth = Arc::new(DynamicBearerAuth::new(None, "OPENAI_API_KEY"));
+            let policy = cli.web.policy()?;
+            let base_url = cli.base_url.as_deref();
+            let reg = cli.web.build_tools(&policy, auth, base_url, &cli.model)?;
             let defs = reg.definitions();
             if *json {
                 println!("{}", serde_json::to_string_pretty(&defs)?);
@@ -337,8 +343,17 @@ fn global_config_dir() -> Option<PathBuf> {
 /// Load `.env` files without overriding variables already set in the shell.
 /// Precedence: shell env > project `.env` (cwd or ancestors) > global `~/.config/harness/.env`.
 /// The global file lets an installed `4harness` binary run from any directory.
+/// Network policy is only read from the shell or global file, never from a project.
 fn load_env_files() {
-    let _ = dotenvy::dotenv();
+    if let Ok(vars) = dotenvy::dotenv_iter() {
+        for (key, value) in vars.map_while(Result::ok) {
+            if web::operator_only(&key) {
+                eprintln!("{YELLOW}Ignoring {key} from the project .env; set it in your shell or global config{RESET}");
+            } else if std::env::var_os(&key).is_none() {
+                std::env::set_var(&key, value);
+            }
+        }
+    }
     if let Some(global) = global_config_dir().map(|d| d.join(".env")) {
         if global.is_file() {
             let _ = dotenvy::from_path(&global);
@@ -374,21 +389,46 @@ fn build_live_engine(cli: &Cli, db_path: &Path) -> Result<LiveEngine> {
         None => ComposedHttpProvider::openai_from_env(&cli.model, dialect, cli.base_url.clone())?,
     });
 
-    let engine = assemble_engine(cli, db_path, provider.clone())?;
+    let auth = Arc::new(DynamicBearerAuth::new(
+        cli.api_key.clone(),
+        "OPENAI_API_KEY",
+    ));
+    let engine = assemble_engine(cli, db_path, provider.clone(), auth)?;
     Ok((engine, provider))
+}
+
+/// A daemon has nobody watching by default, so its commands stay offline unless configured.
+fn bash_network(cli: &Cli) -> NetworkAccess {
+    match (cli.web.bash_network, &cli.command) {
+        (Some(access), _) => access.into(),
+        (None, Some(Commands::Serve { .. })) => NetworkAccess::Deny,
+        (None, _) => NetworkAccess::Ask,
+    }
 }
 
 fn assemble_engine(
     cli: &Cli,
     db_path: &Path,
     provider: Arc<dyn ModelProvider>,
+    auth: Arc<dyn AuthStrategy>,
 ) -> Result<Arc<HarnessEngine>> {
     let store = Arc::new(SqliteEventStore::open(db_path)?);
-    let policy = Arc::new(EnterprisePolicyEngine::new(PolicyConfig::default()));
-    let redactor = Arc::new(SecretRedactor::new());
-    let tools = ToolRegistry::with_builtin_defaults();
     let sandbox = select_sandbox(cli.sandbox.into());
+    let bash_network = bash_network(cli);
+    let web_policy = cli.web.policy()?;
+    let tools = cli
+        .web
+        .build_tools(&web_policy, auth, cli.base_url.as_deref(), &cli.model)?;
+    let policy = EnterprisePolicyEngine::new(PolicyConfig {
+        bash_network,
+        bash_network_enforced: sandbox.enforces_network_isolation(),
+        ..PolicyConfig::default()
+    })
+    .with_web_policy(web_policy);
+    let policy = Arc::new(policy);
+    let redactor = Arc::new(SecretRedactor::new());
     let engine_config = EngineConfig {
+        bash_network,
         reasoning_effort: cli.reasoning_effort.map(Into::into),
         ..EngineConfig::default()
     };
@@ -421,7 +461,7 @@ async fn run_tui(
         resolve_dialect(cli),
         cli.base_url.clone(),
     )?);
-    let engine = assemble_engine(cli, &db_path, provider.clone())?;
+    let engine = assemble_engine(cli, &db_path, provider.clone(), auth.clone())?;
     let resumed = session.is_some();
     let session_id = match session {
         Some(id) => id,
@@ -838,6 +878,13 @@ fn run_doctor(cli: &Cli, workspace: &Path, db_path: &Path) -> Result<()> {
             "unavailable on this host (using secret-scrubbed scoped-process sandbox)"
         }
     );
+    if select_sandbox(cli.sandbox.into()).enforces_network_isolation() {
+        println!(
+            "  {GREEN}✓{RESET} Bash network:    off unless approved (enforced by the OS sandbox)"
+        );
+    } else {
+        println!("  {YELLOW}!{RESET} Bash network:    not enforced by this sandbox; only recognizable network commands are gated");
+    }
     let _store = SqliteEventStore::open(db_path)?;
     println!("  {GREEN}✓{RESET} SQLite WAL DB:   {}", db_path.display());
     println!("  {GREEN}✓{RESET} Workspace Root:  {}", workspace.display());
@@ -847,6 +894,53 @@ fn run_doctor(cli: &Cli, workspace: &Path, db_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bash_network_is_gated_by_default_and_off_for_the_daemon() {
+        let access = |args: &[&str]| bash_network(&Cli::try_parse_from(args).unwrap());
+        assert_eq!(access(&["harness"]), NetworkAccess::Ask);
+        assert_eq!(access(&["harness", "serve"]), NetworkAccess::Deny);
+        let explicit = ["harness", "serve", "--bash-network", "ask"];
+        assert_eq!(access(&explicit), NetworkAccess::Ask);
+    }
+
+    #[test]
+    fn web_flags_control_which_tools_exist() {
+        let tools = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let auth = Arc::new(DynamicBearerAuth::new(None, "OPENAI_API_KEY"));
+            let policy = cli.web.policy().unwrap();
+            let base_url = cli.base_url.as_deref();
+            let reg = cli.web.build_tools(&policy, auth, base_url, "m").unwrap();
+            (
+                reg.get("web_fetch").is_some(),
+                reg.get("web_search").is_some(),
+            )
+        };
+        let openai = "https://api.openai.com/v1";
+        assert_eq!(tools(&["harness", "--base-url", openai]), (true, true));
+        assert_eq!(
+            tools(&["harness", "--base-url", "http://llm.corp/v1"]),
+            (true, false)
+        );
+        assert_eq!(tools(&["harness", "--web", "off"]), (false, false));
+        let bad = Cli::try_parse_from(["harness", "--web-allow", "https://a.b/c"]).unwrap();
+        assert!(bad.web.policy().is_err());
+    }
+
+    #[test]
+    fn project_env_cannot_loosen_network_policy() {
+        for key in [
+            "HARNESS_WEB",
+            "HARNESS_WEB_ALLOW",
+            "HARNESS_BASH_NETWORK",
+            "HARNESS_HOME",
+        ] {
+            assert!(web::operator_only(key), "{key}");
+        }
+        assert!(!web::operator_only("HARNESS_MODEL"));
+        assert!(!web::operator_only("OPENAI_API_KEY"));
+    }
 
     #[test]
     fn default_cli_uses_responses_dialect_for_gpt_6_models() {

@@ -204,7 +204,7 @@ impl EnterprisePolicyEngine {
             deny_bash_patterns,
             approval_bash_patterns,
             network_bash_pattern: Regex::new(
-                r"(?i)\b(?:curl|wget|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|dig|nslookup|host|ping)\b|/dev/(?:tcp|udp)/|\bhttps?://|\bgit\s+(?:push|pull|fetch|clone)\b",
+                r"(?i)\b(?:curl|wget|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|dig|nslookup)\b|/dev/(?:tcp|udp)/|\bhttps?://|\bgit\s+(?:push|pull|fetch|clone)\b",
             )
             .unwrap(),
             web: WebPolicy::default(),
@@ -318,22 +318,22 @@ impl PolicyEngine for EnterprisePolicyEngine {
                     return network;
                 }
 
+                // One approval covers the whole command, so the operator must see every reason.
+                let mut reasons: Vec<&str> = Vec::new();
                 if self.config.require_approval_for_destructive_bash {
-                    for (re, reason) in &self.approval_bash_patterns {
-                        if re.is_match(command) {
-                            // One approval covers both, so the operator must see both reasons.
-                            let reason = match &network {
-                                PolicyDecision::RequireApproval { reason: net } => {
-                                    format!("{reason}; {net}")
-                                }
-                                _ => (*reason).to_string(),
-                            };
-                            return PolicyDecision::RequireApproval { reason };
-                        }
+                    let matched = self.approval_bash_patterns.iter();
+                    reasons.extend(matched.filter(|(re, _)| re.is_match(command)).map(|r| r.1));
+                }
+                if let PolicyDecision::RequireApproval { reason } = &network {
+                    reasons.push(reason);
+                }
+                if reasons.is_empty() {
+                    PolicyDecision::Allow
+                } else {
+                    PolicyDecision::RequireApproval {
+                        reason: reasons.join("; "),
                     }
                 }
-
-                network
             }
             "web_fetch" => {
                 let outbound = self.check_outbound(&args);
@@ -493,14 +493,30 @@ mod tests {
         let key = "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
         let encoded = key.replace('-', "%2D");
         for (tool, args) in [
-            ("web_fetch", json!({ "url": format!("https://docs.rs/?q={key}") })),
-            ("web_fetch", json!({ "url": format!("https://docs.rs/?q={encoded}") })),
+            (
+                "web_fetch",
+                json!({ "url": format!("https://docs.rs/?q={key}") }),
+            ),
+            (
+                "web_fetch",
+                json!({ "url": format!("https://docs.rs/?q={encoded}") }),
+            ),
             ("web_search", json!({ "query": format!("what is {key}") })),
         ] {
             assert!(evaluate(&engine, tool, args).starts_with("deny: request contains"));
         }
-        assert_eq!(evaluate(&engine, "web_search", json!({ "query": "tokio select" })), "allow");
-        assert_eq!(evaluate(&engine, "web_fetch", json!({ "url": "https://docs.rs/tokio" })), "allow");
+        assert_eq!(
+            evaluate(&engine, "web_search", json!({ "query": "tokio select" })),
+            "allow"
+        );
+        assert_eq!(
+            evaluate(
+                &engine,
+                "web_fetch",
+                json!({ "url": "https://docs.rs/tokio" })
+            ),
+            "allow"
+        );
         assert!(evaluate(&engine, "web_fetch", json!({ "url": "/tokio" })).starts_with("deny"));
         assert!(evaluate(&engine, "web_fetch", json!({})).starts_with("deny"));
     }
@@ -519,7 +535,10 @@ mod tests {
         let local = json!({ "command": "cargo test" });
 
         let ask = engine(NetworkAccess::Ask, true);
-        assert_eq!(evaluate(&ask, "bash", online.clone()), "ask: command requests network access");
+        assert_eq!(
+            evaluate(&ask, "bash", online.clone()),
+            "ask: command requests network access"
+        );
         // The sandbox blocks it, so there is nothing to approve.
         assert_eq!(evaluate(&ask, "bash", curl.clone()), "allow");
         assert_eq!(evaluate(&ask, "bash", local.clone()), "allow");
@@ -530,10 +549,17 @@ mod tests {
 
         let deny = engine(NetworkAccess::Deny, true);
         assert!(evaluate(&deny, "bash", online.clone()).starts_with("deny"));
-        assert_eq!(evaluate(&engine(NetworkAccess::Allow, true), "bash", online), "allow");
+        assert_eq!(
+            evaluate(&engine(NetworkAccess::Allow, true), "bash", online),
+            "allow"
+        );
 
         let both = json!({ "command": "sudo apt update", "network": true });
         assert!(evaluate(&ask, "bash", both.clone()).ends_with("; command requests network access"));
         assert!(evaluate(&deny, "bash", both).starts_with("deny"));
+
+        let hidden = json!({ "command": "rm -rf build; sudo reboot" });
+        let reasons = evaluate(&ask, "bash", hidden);
+        assert!(reasons.contains("rm -rf") && reasons.contains("sudo"));
     }
 }

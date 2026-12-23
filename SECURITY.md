@@ -8,6 +8,18 @@
 2. **Linear-Time Streaming DLP Redaction:** All tool outputs and persisted events pass through an `O(n)` `aho-corasick` + `regex` redaction pipeline before crossing external model boundaries.
 3. **Workspace Write Containment:** Built-in filesystem tools enforce canonicalized workspace root containment, and macOS Seatbelt / Linux `bwrap` drivers apply OS-level write isolation and sensitive-directory (`~/.ssh`, `~/.aws`, `~/.gnupg`) read denial.
 4. **Tamper-Evident Hash-Chained Audit Log:** Every session event persisted to SQLite/Postgres includes a SHA-256 cryptographic link (`prev_hash` -> `event_hash`) verifiable via `4harness sessions verify <session-id>`.
+5. **Governed Network Access:**
+   - `web_fetch` checks the URL and every redirect against domain rules, and refuses hosts that resolve to private, loopback, or cloud metadata addresses. The check happens inside the HTTP client's resolver, so DNS rebinding cannot bypass it.
+   - Web requests are GET only, carry no cookies or credentials, and are refused if they contain a recognizable secret.
+   - On macOS, `bash` commands have no network access unless an operator approves it.
+
+### Known Limits
+
+- Web pages can contain prompt injection. Page text is labeled as untrusted, but that is guidance for the model, not a boundary. The network, approval, and filesystem rules are the boundary.
+- Secret detection matches known credential formats. It does not catch arbitrary private text or re-encoded secrets.
+- Once a `bash` command is approved for network access, it can reach any host. Per-domain filtering for `bash` needs the planned egress proxy.
+- Without Seatbelt, `bash` network access is gated only by recognizing common commands. Enforce it with container or firewall rules.
+- `web_fetch` ignores `HTTPS_PROXY`, because a proxy would resolve hostnames outside the checks above.
 
 ## Reporting a Vulnerability
 

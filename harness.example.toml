@@ -22,7 +22,7 @@ auth = { type = "bearer_env", env = "OPENAI_API_KEY" }
 
 [sandbox]
 mode = "auto" # "auto" (macOS Seatbelt / Linux bwrap / scoped fallback), "seatbelt", or "scoped"
-allow_network = true
+bash_network = "ask" # "allow", "ask" (approve each command that requests it), or "deny"
 command_timeout_secs = 60
 
 [policy]

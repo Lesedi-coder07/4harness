@@ -18,6 +18,7 @@
   | `write_file` | Workspace-confined atomic writer with unified diff preview |
   | `edit_file` | Exact + whitespace-normalized fuzzy block patcher with colored unified diffs |
   | `bash` | OS-sandboxed command runner with timeout enforcement and automatic credential env stripping |
+- **Governed Web Access:** `web_fetch` reads one page as Markdown and `web_search` finds pages with citations. See [Web Access](#web-access).
 - **Defense-in-Depth Enterprise Security:**
   - **Child Env Secret Stripping:** `OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`, and `*_API_KEY` / `*_SECRET` variables are stripped from every `bash` tool subprocess—prompt injection running `env` cannot exfiltrate host credentials.
   - **Linear-Time `O(n)` DLP Redaction:** `Aho-Corasick` pre-filtered regex pipeline scrubs leaked API keys, AWS keys, GitHub PATs, Slack tokens, JWTs, and PEM private keys before tool outputs reach external LLMs or persisted logs.
@@ -70,7 +71,32 @@ Verify your environment, OS sandbox driver, and SQLite WAL store:
 4harness --model gpt-6.2-sol --reasoning-effort high "Find all trait definitions using grep_search"
 ```
 
-The terminal UI streams formatted replies, shows each tool call with its output or diff, asks before gated actions, and keeps your normal terminal scrollback. Type `/` for the command menu (`/model`, `/effort`, `/key`, `/tools`, `/verify`, `/events`, `/session`, `/clear`, `/quit`). `/model` opens a selector of the models your API key can use (type to filter, ↑/↓, enter), and `/model <name>` switches directly. `esc` interrupts a turn, and `alt+enter` inserts a newline. Use `--plain` for the line-based REPL, which is also used when input or output is not a terminal.
+The terminal UI draws each turn along one vertical line: the gutter names who acted (`you`, `4h`, `read`, `edit`, `run`, `gate`), and a strip above the prompt shows whether it is ready, busy, or waiting at a gate. Gated actions wait for `y` (once), `a` (the same tool and reason, this session), or `n`. Your normal terminal scrollback is kept. Type `/` for the command menu (`/model`, `/effort`, `/key`, `/tools`, `/verify`, `/events`, `/session`, `/new`, `/quit`). `/model` opens a selector of the models your API key can use (type to filter, ↑/↓, enter), and `/model <name>` switches directly. `esc` stops a turn, and `alt+enter` inserts a newline. Use `--plain` for the line-based REPL, which is also used when input or output is not a terminal.
+
+---
+
+## Web Access
+
+The agent can read current documentation with two tools:
+
+- `web_fetch` downloads one public HTTPS page and returns it as Markdown, in chunks for long pages. It does not run JavaScript.
+- `web_search` asks OpenAI's hosted search in a separate request that contains only the query. OpenAI bills these searches, and their tokens are shown in the tool result, not in the session total. The tool is available only when using OpenAI's own API.
+
+Common documentation sites (docs.rs, MDN, GitHub, docs.python.org, and others) need no approval. Other domains ask first.
+
+`bash` commands run without network access. The agent has to request it for a command such as `cargo add`, and you approve the request. In `serve`, those requests are refused unless you pass `--bash-network ask` or `allow`. macOS Seatbelt enforces this. On other systems only recognizable network commands are gated, so use container or firewall rules there.
+
+| Flag | Environment variable | Effect |
+| :--- | :--- | :--- |
+| `--web on\|off` | `HARNESS_WEB` | Enable or remove both web tools |
+| `--web-allow DOMAIN` | `HARNESS_WEB_ALLOW` | Fetch from more domains without asking |
+| `--web-block DOMAIN` | `HARNESS_WEB_BLOCK` | Never fetch or list these domains |
+| `--web-unlisted allow\|ask\|deny` | `HARNESS_WEB_UNLISTED` | Handling of domains on no list (default `ask`) |
+| `--web-private-host HOST[:PORT]` | `HARNESS_WEB_PRIVATE_HOSTS` | Allow an internal host at a private address |
+| `--bash-network allow\|ask\|deny` | `HARNESS_BASH_NETWORK` | Network access for `bash` commands that request it |
+| `--search-model MODEL` | `HARNESS_SEARCH_MODEL` | Model that runs searches (default: `--model`) |
+
+Lists are comma-separated, and domains include their subdomains. Set these in your shell or `~/.config/harness/.env`: except for `HARNESS_SEARCH_MODEL`, they are ignored in a project's `.env`, so a cloned repository cannot loosen them. `--yes` also approves network requests.
 
 ---
 
@@ -109,6 +135,7 @@ harness/
 │   ├── harness-policy/     # Aho-Corasick + Regex DLP redactor & governance PolicyEngine
 │   ├── harness-sandbox/    # macOS Seatbelt sandbox & secret-scrubbed process isolation
 │   ├── harness-tools/      # 6 native Rust tools (embedded ripgrep, fuzzy patcher, bash)
+│   ├── harness-web/        # `web_fetch` & `web_search` with SSRF protection
 │   ├── harness-storage/    # SQLite WAL append-only event store & history projector
 │   ├── harness-core/       # Parallel async turn engine & stateless HITL pause/resume
 │   ├── harness-server/     # Axum HTTP/SSE control plane & outbound remote worker queue

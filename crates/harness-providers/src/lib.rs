@@ -77,7 +77,8 @@ pub fn is_openai_reasoning_model(model: &str) -> bool {
     false
 }
 
-fn is_official_openai_base_url(base_url: Option<&str>) -> bool {
+/// Whether `base_url` (or its absence) points at OpenAI itself rather than a compatible gateway.
+pub fn is_official_openai_base_url(base_url: Option<&str>) -> bool {
     match base_url.map(str::trim).filter(|s| !s.is_empty()) {
         None => true,
         Some(url) => {

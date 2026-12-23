@@ -51,6 +51,12 @@ pub struct CommandOutput {
 #[async_trait]
 pub trait SandboxDriver: Send + Sync {
     fn driver_name(&self) -> &str;
+
+    /// Whether `allow_network: false` is enforced by the OS, not merely requested.
+    fn enforces_network_isolation(&self) -> bool {
+        false
+    }
+
     async fn execute(&self, spec: CommandSpec) -> Result<CommandOutput, SandboxError>;
 }
 
@@ -129,7 +135,12 @@ impl SeatbeltSandbox {
         let mut profile = String::from("(version 1)\n(allow default)\n");
 
         if !allow_network {
-            profile.push_str("(deny network*)\n");
+            // Also deny asking other, unsandboxed processes to do it: opening a URL in the
+            // browser, scripting an app, or submitting a launchd job.
+            profile.push_str(
+                "(deny network*)\n(deny lsopen)\n(deny appleevent-send)\n\
+                 (deny process-exec (literal \"/bin/launchctl\"))\n",
+            );
         }
 
         // Deny writes globally, then allowlist workspace + ephemeral system temp dirs.
@@ -176,6 +187,10 @@ fn escape_sbpl_path(path: &Path) -> String {
 impl SandboxDriver for SeatbeltSandbox {
     fn driver_name(&self) -> &str {
         "macos-seatbelt"
+    }
+
+    fn enforces_network_isolation(&self) -> bool {
+        true
     }
 
     async fn execute(&self, spec: CommandSpec) -> Result<CommandOutput, SandboxError> {
@@ -300,5 +315,26 @@ mod tests {
         assert!(!out.stdout.contains("HARNESS_TEST_DUMMY_API_KEY"));
         assert!(!out.stdout.contains("sk-dummy-secret-value"));
         assert!(out.stdout.contains("HARNESS_SANDBOX=1"));
+    }
+
+    #[tokio::test]
+    async fn seatbelt_cuts_all_network_access_unless_allowed() {
+        if !SeatbeltSandbox::is_supported() {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let connect = |allow_network| {
+            SeatbeltSandbox.execute(CommandSpec {
+                command: format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}"),
+                cwd: dir.path().to_path_buf(),
+                workspace_root: dir.path().to_path_buf(),
+                timeout: Duration::from_secs(5),
+                allow_network,
+            })
+        };
+        assert_ne!(connect(false).await.unwrap().exit_code, 0);
+        assert_eq!(connect(true).await.unwrap().exit_code, 0);
     }
 }

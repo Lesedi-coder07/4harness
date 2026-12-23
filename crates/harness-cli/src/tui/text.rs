@@ -7,8 +7,13 @@ pub const PLAIN: &str = "";
 pub const BOLD: &str = "\x1b[1m";
 pub const DIM: &str = "\x1b[2m";
 pub const ITALIC: &str = "\x1b[2;3m";
-pub const ACCENT: &str = "\x1b[38;5;173m";
-pub const ACCENT_BOLD: &str = "\x1b[1;38;5;173m";
+/// Hi-vis lime, darkened where it is text so it stays legible on light themes.
+pub const ACCENT: &str = "\x1b[38;5;106m";
+pub const ACCENT_BOLD: &str = "\x1b[1;38;5;106m";
+pub const FILL: &str = "\x1b[1;38;5;16;48;5;191m";
+pub const FILL_WARN: &str = "\x1b[1;38;5;16;48;5;214m";
+pub const STRIP: &str = "\x1b[38;5;253;48;5;237m";
+pub const STRIP_DIM: &str = "\x1b[38;5;248;48;5;237m";
 pub const CODE: &str = "\x1b[38;5;110m";
 pub const GREEN: &str = "\x1b[32m";
 pub const YELLOW: &str = "\x1b[33m";
@@ -142,17 +147,17 @@ impl Markdown {
         if let Some(lang) = trimmed.strip_prefix("```") {
             self.in_code = !self.in_code;
             let label = if self.in_code {
-                format!("╭─ {lang}")
+                format!("┄┄ {lang}")
             } else {
-                "╰─".to_string()
+                "┄┄".to_string()
             };
             return wrap(&[span(label, DIM)], max, first, rest);
         }
         if self.in_code {
             let mut f = first.to_vec();
-            f.push(span("│ ", DIM));
+            f.push(span("  ", PLAIN));
             let mut r = rest.to_vec();
-            r.push(span("│ ", DIM));
+            r.push(span("  ", PLAIN));
             return wrap(&[span(line, CODE)], max, &f, &r);
         }
 
@@ -168,7 +173,7 @@ impl Markdown {
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
         {
-            f.push(span(format!("{}• ", " ".repeat(indent)), ACCENT));
+            f.push(span(format!("{}▪ ", " ".repeat(indent)), ACCENT));
             r.push(span(" ".repeat(indent + 2), PLAIN));
             item
         } else if let Some(quote) = trimmed.strip_prefix("> ") {
