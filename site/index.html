@@ -5,6 +5,7 @@
 <title>4Harness agent runtime</title>
 <meta name="claude:search" content="Landing page for 4Harness, an open-source AI agent runtime for enterprises. It answers the objections security teams raise. Visitors work a terminal approval gate, tamper with a live SHA-256 audit chain, switch model endpoints and download the source. Stark black, white and lime product site with a 3D glass numeral 4, in the style of developer-tool homepages.">
 <meta name="description" content="The AI agent runtime for enterprise: inside your network, under your rules, with proof of every step.">
+<meta name="author" content="Sulta Tech">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23d7ff5f'/%3E%3Cpath fill-rule='evenodd' d='M18 26v-4.300H7.500v-4.800L16.300 6H23v11.200h3v4.500h-3V26zM18 17.200V9.800l-5.600 7.400z'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -165,7 +166,8 @@ mark{background:var(--ink);color:var(--bg);padding:.42em .7em;overflow-wrap:anyw
 .sh pre{flex:1;margin:0;padding:22px 20px;overflow-x:auto;font-size:clamp(13px,1.15vw,16px);line-height:1.4;scrollbar-width:none}
 .sh button{align-self:stretch;padding:0 24px;border-left:1px solid #4e4e4e;font-size:15px;min-width:92px;text-align:center}.sh button:hover{background:var(--lime);color:#000}
 footer{display:flex;flex-wrap:wrap;gap:8px 28px;padding:28px 0 32px;font-size:15px;color:#a3a3a3}
-footer a{text-decoration:none;padding:8px 0}footer a:hover{color:#fff}footer span{margin-right:auto;padding:8px 0}
+footer a{text-decoration:none;padding:8px 0}footer a:hover{color:#fff}footer span a{text-decoration:underline;text-decoration-color:var(--lime);text-decoration-thickness:2px;text-underline-offset:5px}footer span a:hover{color:var(--lime)}footer span{margin-right:auto;padding:8px 0;color:#fff;font-weight:500}
+@media(max-width:600px){footer{gap:4px 22px}footer span{flex:1 0 100%}}
 @media(max-width:820px){.get .big{top:auto;bottom:230px;width:74vw;right:-14vw}.get .small{margin-bottom:calc(82vw + 56px)}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
 </style>
@@ -271,7 +273,7 @@ footer a{text-decoration:none;padding:8px 0}footer a:hover{color:#fff}footer spa
     <a class="btn" data-zip href="https://github.com/Lesedi-coder07/4harness/archive/e0d296b.zip"><svg aria-hidden="true"><use href="#down"/></svg>Download 4Harness</a>
     <p class="small">v0.1.0 source under Apache 2.0, so your security team can read every line. Needs Rust to build.</p>
     <div class="sh"><pre tabindex="0" aria-label="Install command"><code id="install">curl -L https://github.com/Lesedi-coder07/4harness/archive/e0d296b.tar.gz | tar -xz &amp;&amp; ./4harness-*/install.sh</code></pre><button id="copy">Copy</button></div>
-    <footer><span>4Harness</span><a href="https://github.com/Lesedi-coder07/4harness">GitHub</a><a href="https://github.com/Lesedi-coder07/4harness/blob/e0d296b/docs/ARCHITECTURE.md">Architecture</a><a href="https://github.com/Lesedi-coder07/4harness/blob/e0d296b/SECURITY.md">Security</a><a href="https://github.com/Lesedi-coder07/4harness/blob/e0d296b/LICENSE">License</a></footer>
+    <footer><span>Built by the team at <a href="https://www.sultatech.com/">Sulta Tech</a></span><a href="https://github.com/Lesedi-coder07/4harness">GitHub</a><a href="https://github.com/Lesedi-coder07/4harness/blob/e0d296b/docs/ARCHITECTURE.md">Architecture</a><a href="https://github.com/Lesedi-coder07/4harness/blob/e0d296b/SECURITY.md">Security</a><a href="https://github.com/Lesedi-coder07/4harness/blob/e0d296b/LICENSE">License</a></footer>
   </div>
 </section>
 </main>
